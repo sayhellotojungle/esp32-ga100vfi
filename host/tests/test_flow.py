@@ -1,4 +1,5 @@
 import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -128,7 +129,7 @@ class OnceEmpty(Board):
 
 def coord(**over):
     c = dict(policy.RECIPE)
-    c.update(vd=375, delay=64, pw=222, pulses=2)
+    c.update(vd=375, delay=64)
     c.update(over)
     return c
 
@@ -240,6 +241,19 @@ class Loop(unittest.TestCase):
             flow.run(b, "0000:01:00.0", iter([coord()]).__next__, 1, CFG, self.out,
                      pf(), revert=True)
         self.assertIn("w", b.cmds)
+
+    def test_a_hit_prints_the_commands_for_everything_after_it(self):
+        """判决当场把取证与后续命令摊开：窗口易失，人不该在这时候去翻手册。"""
+        b = Board()
+        coords = iter([coord(), coord()])
+        with bench(verdicts=(UNDER, WINDOW)):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                flow.run(b, "0000:01:00.0", lambda: next(coords), 9, CFG, self.out, pf())
+        text = out.getvalue()
+        self.assertIn("fuse capture", text)
+        self.assertIn("fuse crosscheck", text)
+        self.assertIn("fuse burn", text)
+        self.assertIn(os.path.join(self.out, "window"), text)   # 目录都给全，抄了就能跑
 
     def test_a_poison_is_ledgered_before_everything_stops(self):
         b = Board()

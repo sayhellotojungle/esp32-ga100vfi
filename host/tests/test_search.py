@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import sys
@@ -53,6 +55,18 @@ class State(unittest.TestCase):
         self.assertEqual(self.search().unfreeze("已取证并烧写"), 1)
         self.assertIsNotNone(self.search().next_coord())
 
+    def test_a_frozen_hit_names_the_commands_that_come_next(self):
+        """续跑/查 status 时也要看得见下一步敲什么：光说「去取证」等于没说。"""
+        s = self.search()
+        c = s.next_coord()
+        s.record("goldilocks", c["vd"], c["delay"], c["pw"], c["pulses"], dsov=0, crc=0x55)
+        report = self.search().report()
+        self.assertIn("ga100vfi window", report)
+        self.assertIn("fuse capture", report)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(self.search().next_coord())
+        self.assertIn("unfreeze", err.getvalue())
+
     def test_history_outside_the_band_leaves_no_armless_cluster(self):
         """历史里有带外坐标（换过带）时别留下空簇。
 
@@ -60,7 +74,7 @@ class State(unittest.TestCase):
         只有先验、分数偏乐观，被选中之后 `max(arms)` 拿到空列表 —— search 打完一发就崩在
         开下一发之前。
         """
-        bounds = dict(BOUNDS, cycle_shots=1000)      # 默认带：delay 0..200
+        bounds = dict(BOUNDS, cycle_shots=1000)      # 默认带：delay 60..480
         s = search.Search(self.path, bounds, seed=3)
         for d in range(1, 401):                      # 历史是按 1..400 打的
             s.record("warm", 375, d, s.b["pw"], s.b["pulses"], dsov=1, crc=0x57)
@@ -106,11 +120,11 @@ class Bounds(unittest.TestCase):
                          (366, 384, 20, 60, 180))
 
     def test_seed_delay_follows_a_band_that_excludes_it(self):
-        self.assertEqual(policy.bounds(min_delay=100, max_delay=200)["seed_delay"], 100)
+        self.assertEqual(policy.bounds(min_delay=200, max_delay=480)["seed_delay"], 200)
 
     def test_a_nonsense_band_stops_before_any_shot(self):
         for over in (dict(min_v=380, max_v=366), dict(min_delay=-50), dict(pulses=20),
-                     dict(pw=0), dict(cycle_shots=0)):
+                     dict(pw=0), dict(min_pw=200, max_pw=150), dict(cycle_shots=0)):
             with self.assertRaises(policy.BadBand):
                 policy.bounds(**over)
 

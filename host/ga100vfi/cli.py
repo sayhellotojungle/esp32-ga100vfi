@@ -59,7 +59,7 @@ def _pf_kwargs(a) -> dict:
 def cmd_search(a) -> int:
     b = policy.bounds(min_v=a.min_v, max_v=a.max_v, min_delay=a.min_delay,
                       max_delay=a.max_delay, cycle_shots=a.max_shots, pw=a.pw,
-                      pulses=a.pulses)
+                      min_pw=a.min_pw, max_pw=a.max_pw, pulses=a.pulses)
     sr = search.Search(a.state, b, seed=a.seed)
     print(sr.report().splitlines()[0])
     out = _out_dir(a, "search")
@@ -110,7 +110,11 @@ def cmd_status(a) -> int:
 
 
 def cmd_window(a) -> int:
-    """命中之后的取证，全部只读（classify 固有的一次 DSOV 写）。"""
+    """命中后的第一道取证，全部只读（classify 固有的一次 DSOV 写）。
+
+    它只回答「窗口开没开」；「能不能烧」要 CMD_SENSE 之后看 ENABLE_FUSE_PROGRAM，
+    那是 `fuse capture`（自己会发）与 `fuse probe` 的事。
+    """
     os.makedirs(a.out, exist_ok=True)
     if not on_bus(a.bdf):
         print(f"{a.bdf} 不在总线上：窗口随卡一起没了。", file=sys.stderr)
@@ -133,10 +137,12 @@ def cmd_window(a) -> int:
     print(json.dumps(v["checks"], indent=2))
     print("窗口判据：" + ("全部通过" if v["passed"] else "未全通过（看上面的分项）"))
     rows = os.path.join(a.out, "rows.txt")
-    print("下一步：熔丝全表取证 + 计划（ffcalc gen/sim/verify 与 crosscheck 互相对账）")
-    print(f"  python -m ga100vfi fuse capture -o {rows}")
-    print(f"  python -m ga100vfi fuse crosscheck {rows} <plan.json>")
-    print(f"  python -m ga100vfi fuse burn {rows} <plan.json>")
+    print("下一步：熔丝全表取证 —— 一遍 CMD_READ + 抽样复核（CMD_SENSE 由 capture 自己发："
+          "读表前唤回 ENABLE_FUSE_PROGRAM，收尾复判窗口）")
+    print(f"  python -m ga100vfi fuse capture --bdf {a.bdf} -o {rows}")
+    print("之后：计划由 ffcalc gen/sim/verify 出，与 crosscheck 互相对账，再按红线 10 先试烧一条")
+    print(f"  python -m ga100vfi fuse crosscheck --bdf {a.bdf} {rows} <plan.json>")
+    print(f"  python -m ga100vfi fuse burn --bdf {a.bdf} {rows} <plan.json>")
     return 0 if v["passed"] else 1
 
 
@@ -280,7 +286,11 @@ def main(argv=None) -> int:
     s.add_argument("--max-delay", type=int, default=None,
                    help=f"相位带上界 µs（默认 {policy.LIMITS['max_delay']}）")
     s.add_argument("--pw", type=int, default=None,
-                   help=f"脉冲宽度 µs（默认 {policy.RECIPE['pw']}；规划器不扫 pw，想扫就多跑几轮不同 --pw）")
+                   help=f"脉宽种子 µs（默认 {policy.RECIPE['pw']}；规划器在 --min-pw..--max-pw 里搜它）")
+    s.add_argument("--min-pw", type=int, default=None,
+                   help=f"脉宽下界 µs（默认 {policy.LIMITS['min_pw']}）")
+    s.add_argument("--max-pw", type=int, default=None,
+                   help=f"脉宽上界 µs（默认 {policy.LIMITS['max_pw']}）")
     s.add_argument("--pulses", type=int, default=None,
                    help=f"一发里几个脉冲（默认 {policy.RECIPE['pulses']}，固件允许 1..16）")
     s.add_argument("--max-shots", type=int, default=policy.LIMITS["cycle_shots"],

@@ -95,7 +95,7 @@ def wait_card(board: Board, bdf: str, timeout: float) -> None:
             board.reset(2)
         time.sleep(1)
     raise Stop(f"{bdf} 在 {timeout:.0f}s 内没回到 PCIe。先分清是叫得回还是叫不回："
-               "板子按 PEX_RST 后仍不答 = 拔 12V 与 3V3 ≥30 s 再试。")
+               "板子按 PEX_RST 后仍不答 = 整机断电 ≥30 s 再试。")
 
 
 def preflight(board: Board, bdf: str, fw: str, baud: int, wait_card_s: float) -> dict:
@@ -304,6 +304,22 @@ def revive(board: Board, bdf: str, cfg: dict) -> bool:
     return False
 
 
+def forensics(bdf: str, out_dir: str) -> str:
+    """命中当场把「用什么取证、之后用什么」摊开：窗口易失，人不该在这时候翻手册。"""
+    d = os.path.join(out_dir, "window")
+    rows = os.path.join(d, "rows.txt")
+    return "\n".join([
+        "     取证（全只读；全表就一遍，CMD_SENSE 由 capture 自己发，收尾顺带复判窗口）：",
+        f"       python3 -m ga100vfi window       --bdf {bdf} -o {d}",
+        f"       python3 -m ga100vfi fuse capture --bdf {bdf} -o {rows}",
+        "     之后（计划要在开窗之前就备好：ffcalc gen → sim=SIMULATION OK → "
+        "verify=belongs to card）：",
+        f"       python3 -m ga100vfi fuse crosscheck --bdf {bdf} {rows} <plan.json>",
+        f"       python3 -m ga100vfi fuse burn       --bdf {bdf} {rows} <plan.json> "
+        "--rows <一条>   # 红线 10：先试烧一条并独立重读，再续烧其余",
+    ])
+
+
 def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
         preflight_kw: dict | None = None, revert: bool = False, on_result=None) -> list:
     """主循环。next_coord() 给下一个坐标（dict 或 Burst，None 即收工），on_result(r) 每发一次。"""
@@ -311,6 +327,7 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
     os.makedirs(out_dir, exist_ok=True)
     tsv = os.path.join(out_dir, "shots.tsv")
     results, lost_streak, void_streak, spent = [], 0, 0, 0
+    hit = None
 
     def ledger(r: Result) -> None:
         results.append(r)
@@ -332,6 +349,7 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
                     ledger(r)
                     if r.word in policy.HIT:
                         print(f"== 窗口打开（{r.word}）：什么都别再动，先取证 ==")
+                        hit = r
                         return results
                     if r.word in policy.REACTIVE:
                         print("== 有反应但未命中：停手，坐标由人挑 ==")
@@ -348,7 +366,7 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
                         lost_streak += 1
                         if lost_streak >= cfg["max_lost"]:
                             if not revive(board, bdf, cfg):
-                                raise Stop("卡离链且下拉复位叫不回：拔 12V 与 3V3 ≥30 s，"
+                                raise Stop("卡离链且下拉复位叫不回：整机断电 ≥30 s，"
                                            "上电后重跑同一条命令。")
                             print("     下拉复位，卡已恢复，接着打")
                             lost_streak = 0
@@ -365,6 +383,8 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
         st = board.campaign_state()
         print(f"== 结束：{len(results)} 发（板子 tries={st.get('tries')} phase={st.get('phase')}）"
               f" 证据：{out_dir} ==")
+        if hit:
+            print(forensics(bdf, out_dir))
     return results
 
 

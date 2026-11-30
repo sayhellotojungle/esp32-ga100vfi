@@ -49,7 +49,8 @@ class Search:
         self.hist = [h for h in load(state) if h.get("outcome")]
         self.spent = 0
         self.pl = Planner(self.b["min_v"], self.b["max_v"], self.b["min_delay"],
-                          self.b["max_delay"], min_pw=self.b["pw"], max_pw=self.b["pw"],
+                          self.b["max_delay"], min_pw=self.b["min_pw"],
+                          max_pw=self.b["max_pw"],
                           seed_delay=self.b["seed_delay"], seed_pw=self.b["pw"],
                           rng=random.Random(seed))
         for h in self.hist:
@@ -65,7 +66,9 @@ class Search:
         w = self.frozen()
         if w:
             print(f"search: 历史里有未处理的命中 {w['word']}（vd={w['vd']} delay={w['delay']}）"
-                  f"⇒ 先取证；确认窗口已过去再 `python -m ga100vfi unfreeze \"<为什么>\"`",
+                  f"⇒ 先取证：`python3 -m ga100vfi window -o <目录>` 然后 `fuse capture` 读全表"
+                  f"（计划用 ffcalc 出，再 `fuse crosscheck` / `fuse burn`）；"
+                  f"确认窗口已过去再 `python -m ga100vfi unfreeze \"<为什么>\"`",
                   file=sys.stderr)
             return None
         if self.spent >= self.b["cycle_shots"]:
@@ -105,7 +108,9 @@ class Search:
                + " ".join(f"{k}={v}" for k, v in sorted(tally.items()))]
         w = self.frozen()
         if w:
-            out.append(f"  [窗口] {w['word']} @ vd={w['vd']} delay={w['delay']} ⇒ 去取证")
+            out.append(f"  [窗口] {w['word']} @ vd={w['vd']} delay={w['delay']} ⇒ 取证："
+                       "python3 -m ga100vfi window -o <目录> → fuse capture -o <目录>/rows.txt"
+                       " → ffcalc 出计划 → fuse crosscheck/burn")
         else:
             s = self.pl.next_shot()
             out.append(f"  下一发：vd={align_mv(s.v_dip_mv)} delay={s.delay_us} pw={s.pw_us}"
@@ -114,7 +119,8 @@ class Search:
 
     def dry(self, n: int = 20, assume: str = "under") -> str:
         pl = Planner(self.b["min_v"], self.b["max_v"], self.b["min_delay"],
-                     self.b["max_delay"], min_pw=self.b["pw"], max_pw=self.b["pw"],
+                     self.b["max_delay"], min_pw=self.b["min_pw"],
+                     max_pw=self.b["max_pw"],
                      seed_delay=self.b["seed_delay"], seed_pw=self.b["pw"])
         for h in self.hist:
             pl.record(Shot(h["vd"], h["delay"], h["pw"]), h["outcome"])

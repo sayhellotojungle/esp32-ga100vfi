@@ -55,7 +55,7 @@ def require_usable_ctrl(ctrl: int) -> int:
             f"FUSECTRL={ctrl:#010x}：熔丝控制器毒态。每次再读 BAR0 都可能挂死 PCIe 上游，"
             "判据链里没有\"再读一次确认\"。先让毛刺板按住 PEX_RST 2 s 再释放（`j` → `J`），"
             "然后只读一次 FUSECTRL；仍不清才重启判决机（POST 会拉同一根线）；"
-            "最后手段是拔 12V 与 3V3 ≥30 s。")
+            "最后手段是整机断电 ≥30 s。")
     if state == STATE_UNKNOWN:
         raise ControllerUnknown(
             f"FUSECTRL={ctrl:#010x}：既不是 IDLE（{FUSE_IDLE:#010x}）也不是 0xBADFxxxx 触发标记。"

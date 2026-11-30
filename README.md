@@ -32,11 +32,26 @@ strapping 脚（0/3/45/46）不接这两个信号。引脚定义在 [main/board.
   `_DEFECTIVE` 掩码：解锁上限由 die 决定。
 - 要烧的 FF 区被 `SBFE` 挡着。毛刺打的不是熔丝而是**控制行的采样锁存**：Goldilocks 下
   行 0/1 原文不变、派生的 option words 全 0（`DSOV=0`、`CRC=0x55` 说明镜像本身完好）。
-- 打开之后发一次 `CMD_SENSE`：`ENABLE_FUSE_PROGRAM` 回融合值 1 而 `DSOV` 保持 0，
-  此时写 `SBFE_SHADOW=0` + `WDATA_WR_SECURE=0` 才能烧 FF 区。
+- 打开之后发一次 `CMD_SENSE`：`ENABLE_FUSE_PROGRAM` 回融合值 1 而 `DSOV` 保持 0。
+  **放行必须做在它之后**：`CMD_SENSE` 就是把 option words 重读成融合值，`SBFE` 会随之回 1，
+  先写 `SBFE_SHADOW=0`+`WDATA_WR_SECURE=0` 再发 SENSE 等于白放行。取证与烧写都按
+  "SENSE → 放行" 这个顺序（`fuse capture` 在读表前后各发一次，收尾那次顺便证明窗口还活着，§5）。
+- 判决机实测：同一个窗口里 `CMD_SENSE` **有时跑不完** —— `FUSECTRL` 恒读 `0x00000000`
+  （既不是 IDLE 也不是 `0xBADFxxxx`）、`FUSEADDR` 落不住，而 `EFP` 已翻到 1、`SBFE` 已回 1：
+  宏确实重锁了融合块，只是命令口不再应答。这跟功耗 governor（`cmp_hbm_pm` 卸载、`enable=N`）、
+  等待时长（2/8/20 s）、发命令的顺序、整机电源冷启、burst 全都无关；对照是窗口外同一条
+  SENSE 23 ms 回 IDLE。停摆的窗口里 `CMD_PROGRAM` 被受理却静默不烧，**只能冷启重开窗**，
+  重开之后若 `EFP` 已是 1 就直接放行烧（`--no-sense`），别再发 SENSE 去赌。停摆的宏还会
+  **自己**退化到毒态：实测一次停摆之后没人 burst、没人补写，下一次映射读回来就是
+  `0xBADF510E`。所以停摆之后连"多看一眼"都算风险，收工冷启。
+- 判决机上厂商那套 64 GiB **不是熔丝烧出来的**：`/usr/local/share/cmpunlocker/constants.yaml`
+  里 `profiles.*.geometry_rewrite: true`，几何由打了补丁的 booter 在 GSP 引导期直写
+  `fbpa_cfg1(0x9a0204)`/`ltc_lmr(0x100ce0)`/WPR2，权限由 `unlocks.privilege_masks` 开。
+  所以"卡跑着 64 GiB 而熔丝读回来只有 8 GiB"不是矛盾，也不能拿运行态当"熔丝已生效"的证据。
 - FF 是"追加 + 后写覆盖"的脚本，所以只能清位（`new & ~old == 0`），空白行是一次性资源。
-- **坐标不迁移**：波形是配方（固定），`vd`/`delay` 是每卡待寻的坐标。可迁移的是"在控制行
-  latch 时刻打一串欠压脉冲"，不可迁移的是你这张卡的 latch 发生在何时、要多深。
+- **坐标不迁移**：波形是配方（`pulses`/`gap`/`td`/`vr` 固定），`vd`/`delay`/`pw` 是每卡
+  待寻的坐标。可迁移的是"在控制行 latch 时刻打一串欠压脉冲"，不可迁移的是你这张卡的
+  latch 发生在何时、要多深。
 - 命中是每发独立的小概率事件，进度只有一根指标：`DSOV` 是否从 1 变成 0。
 
 ## 3. 部署
@@ -72,8 +87,8 @@ python3 -m ga100vfi shot --vd 375 --delay 64       # 指定坐标打一发
 python3 -m ga100vfi shot --vd 375 --delay 64 --shots 20   # 同坐标连发：一次闸门、一次战役、一份 tsv
 ```
 
-`search` 的带（`--min-v/--max-v/--min-delay/--max-delay/--pw/--pulses/--max-shots`）默认就是
-`policy.LIMITS`，也是生存数据背书过的那一格；带填反了、给了负相位、`--pulses` 超过 16，都在
+`search` 的带（`--min-v/--max-v/--min-delay/--max-delay/--pw/--min-pw/--max-pw/--pulses/--max-shots`）
+默认就是 `policy.LIMITS`，即上游那套配方与带；带填反了、给了负相位、`--pulses` 超过 16，都在
 第一发发出去之前就停手（`[停] …`，退出码 2），不会走到板子回 400。`shot --vd` 落在默认带
 之外只提醒不拦（那是你故意越界），`--delay` 为负直接停。
 
@@ -130,13 +145,23 @@ python3 -m ga100vfi flash --img <bin>     # OTA 升级板子并回读 build
 
 ## 5. 命中之后（只读取证 → 计划 → 烧写）
 
+判到 `goldilocks`/`hit` 的那条命令会把下面这几条连同 BDF 与证据目录一起打出来 —— 窗口易失，
+不必翻手册。手动版：
+
 ```sh
-python3 -m ga100vfi window -o ~/ga100vfi/logs/w1     # 窗口五检 + 影子快照（只读）
-python3 -m ga100vfi fuse capture -o ~/ga100vfi/logs/w1/rows.txt   # 全表取证，两遍，必须逐字节一致
+python3 -m ga100vfi window -o ~/ga100vfi/logs/w1        # 窗口五检 + 影子快照（只读）
+python3 -m ga100vfi fuse capture -o ~/ga100vfi/logs/w1/rows.txt   # 全表取证：一遍 + 抽样复核
 python3 -m ga100vfi fuse crosscheck rows.txt plan.json            # 独立复核计划
 python3 -m ga100vfi fuse burn rows.txt plan.json                  # 试烧 1 条 → 独立重读 → 续烧
 python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.json
 ```
+
+`fuse capture` 读**一遍**全表（512 行）再抽样复核（默认 32 行，`--reverify`；0 关掉）。读两遍
+不会更可信，只会把窗口多暴露一倍时间；真怀疑 `CMD_READ` 的时候 `--twice` 再走第二遍全表。
+`CMD_SENSE` 由 capture 自己发，而且发两次：**读表前**一次（把 `ENABLE_FUSE_PROGRAM` 唤回融合值
+1 —— 没 SENSE 就读出来的表和 `burn` 那一刻看到的不是一回事），**收尾**一次并复判 `DSOV/CRC`：
+窗口是不是被这遍取证弄丢的，当场报，不用等 `burn` 才发现。任何一项不过（读数不一致、收尾窗口
+已关、EFP 不为 1）快照都不落盘 —— 这份表是烧写的依据，不可信就别拿它当依据。
 
 计划由 ffcalc 生成（`ffcalc gen` → `sim` 必须 `SIMULATION OK` → `verify` 必须
 `belongs to card`），再过本仓库的 `crosscheck`。两套实现互相对账，不许只信一套。
@@ -171,10 +196,10 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 | `0xE0040000` | idle | 放行 |
 | `0xFFFFFFFF` | unreachable | 判 `lost`，卡不在总线上，停火不补发 |
 | `0xBADFxxxx` | poisoned | 停手，禁止再读 BAR0 |
-| 其他（实测见过 `0x00000000`） | unknown | 停手；`ga100vfi reset`（拉 2 s 后释放）再重读一次，回到 IDLE 才继续 |
+| 其他（实测见过 `0x00000000`） | 窗口内 = 宏的命令口死了（`FUSEADDR` 同时落不住；`EFP` 可能已经是 1）；窗口外 = unknown | 停手。窗口内不要试热复位：实测"停摆之后热复位/再打一发"跟着就是端点离链，直接冷启（下电或重启走 POST） |
 
 `VOUT_COMMAND` 的 LSB 是 6.25 mV：`372/374/376` 是同一个 PMBus 码 60。搜索按码走，
-台账里的坐标也先对齐到码 —— 默认的 350..390 mV 之间只有 7 个可分辨坐标。
+台账里的坐标也先对齐到码 —— 默认的 280..380 mV 之间只有 16 个可分辨坐标。
 
 ## 7. 安全红线
 
@@ -195,7 +220,9 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 10. 首次命中后先单烧 1 条并独立重读复核，再烧其余；已烧行不重写。
 11. 卡离链不许对上游桥写 `Retrain`+`rescan`（实测无效，且两次把判决机整机挂死）。
 12. 恢复顺序：`ga100vfi reset`（板子拉 `PEX_RST` 2 s）→ 重启判决机（POST 拉同一根线）
-    → 拔 12V+3V3 ≥30 s。
+    → 整机断电 ≥30 s。
+ 13. `CMD_SENSE` 跑不完的窗口不算窗口：里面烧不进去东西，且实测"停摆之后再打一发"紧跟着的
+     就是端点离链。停摆即收工冷启，别拿重复打窗当恢复手段。
 
 ## 8. 出问题怎么办
 
@@ -211,6 +238,9 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 | 开火被 `HTTP Error 409: Conflict` 挡回 | 上一轮还没收干净：`op=stop` 只是置标志，板子下一拍才收 | 连发里主机自己等到闲下来再开第二轮；仍报 409 就 `ga100vfi stop`，`status` 里 `campaign.running=false` 再重跑 |
 | 每发比预期慢 | 台账 `t()` 分段看：`await` 大 = 等板子（含 `settle_ms`）；`link` 大 = 卡回 PCIe 慢，那是物理时间；`read` 大 = 确认读次数或 BAR0 映射 | 分段看清再压：`--settle-ms 250`、`--confirm-reads 1`、`--first-read 0`；`total` 与相邻时刻之差才是主机自己的 |
 | `lost` 且备注是"等不到配置空间应答" | 这一发打完了，但卡回到能答 config 比 `restore_grace_s` 慢 —— 它是截止不是睡眠，放宽不花稳态时间 | 看台账 `t(link=…)` 的分布再放宽 `policy.PACING.restore_grace_s`；每次 lost 会搭一次 4 s 的 revive，所以宁可放宽截止 |
+| `capture` 报「取证结束时窗口已经不在了」 | 这一遍读表做完之前窗口先关了（期间碰了 `PEX_RST`、加载了驱动，或它本来就在临界） | 快照不落盘，坐标已在台账里：重跑同一条 `shot`/`search` 重新开窗，取证期间别再开火、别再 `--revert`；要再省时间用 `--reverify 0` |
+| 窗口内 `CMD_SENSE` 不回 IDLE，`FUSECTRL` 恒读 `0x00000000`、`FUSEADDR` 落不住，可 `EFP` 却已翻到 1（过一会儿不理会它，会自己变成 `0xBADFxxxx` 毒态） | 宏受理了 SENSE、也把融合块重锁了（`SBFE` 回 1），但 FSM 不再报 IDLE —— 命令口在窗口内死了。卸载 `cmp_hbm_pm`、等 20 s、burst、整机电源冷启、5 种波形配方 × 9 个窗口都不改变它；窗口外同一条 SENSE 23 ms 回 IDLE | 这个窗口烧不进去（`CMD_PROGRAM` 静默不烧），别再原地补打同一坐标：它是这张卡的稳定行为，不是坐标产物。冷启重开窗后走 `--no-sense`（`EFP` 已是 1 就别再发 SENSE）；要换的是环境（另一台机器/卡被完整驱动初始化），不是同一个坐标再加发 |
+| 想软覆盖 `STATUS_OPT_*` | 「`CTRL_OPT_*` 在数据中心 GA100 上是惰性的」这个结论的条件是**窗口外** `EN_SW_OVERRIDE=0`；窗口内实测 `OPT_FBP_DISABLE(0x820364)` 写得进，`STATUS_OPT_FBP(0x820d38)` 立刻跟着变 | 易失覆盖可以在窗口内伪造几何（冷启即失效），但它救不了 SENSE：把 `STATUS_OPT_FBP` 顶成与 `defective` 一致之后 SENSE 仍然跑不完。持久上限只有 FF 一条路 |
 | 坐标打了 N 发零反应 | 命中是概率事件，零反应不是"该格空"的证据 | 换相位档或换码，别在同一个码上无限加发 |
 
 参数只有一个出处：`host/ga100vfi/policy.py`（波形配方、搜索边界、每发节奏）。
@@ -234,7 +264,7 @@ tools/           deploy.py 部署、gen_webui.py、sync_arduino.py、attach_iden
 - 复位时间轴由软件调度，`board.last.slip_us`/`reset_slip_us`（串口那行是 `slip=`/`reset_slip=`）
   报执行偏差，不承诺确定性硬件时序。
 - `board.last.vout_uv` 取自 `STATUS_VOUT(0x0b)` bit4，位位置无厂商文档佐证，只用于"VRM 是否
-  应答"，不许当作 12V 轨电压引用。
+  应答"，不许当作轨电压读数引用。
 - 收益上限由 die 决定（原厂 `_DEFECTIVE` 掩码清不掉）；本仓库只担保"影子等于目标、
   剩余计划 0 条"这类可验证判据。
 

@@ -17,11 +17,14 @@ restore_grace_s 是"等卡回到能答配置空间"的截止，不是睡眠：�
 FW = "0.5.11"
 BAUD = 1000000
 
+# 配方与带 = 上游 pico-ga100vfi 的 campaign 默认值（354/-60/750，3×198×150 @117，
+# 带 280..380 mV × 60..480 µs × 150..260 µs，预算 500 发）。本仓库实测背书过的那一格
+# （375/72，2×222×150，带 350..390 × 0..200）在它自己的生存数据里，改回来见 git 历史。
 RECIPE = {
-    "pulses": 2,
-    "pw": 222,
+    "pulses": 3,
+    "pw": 198,
     "gap": 150,
-    "td": -40,
+    "td": -60,
     "vr": 750,
     "tr": -20,
     "swin": 0,
@@ -31,15 +34,17 @@ RECIPE = {
 WIRE = ("vd", "pw", "gap", "pulses", "td", "vr", "tr", "swin", "revert")
 
 LIMITS = {
-    "min_v": 350,
-    "max_v": 390,
-    "min_delay": 0,
-    "max_delay": 200,
+    "min_v": 280,
+    "max_v": 380,
+    "min_delay": 60,
+    "max_delay": 480,
     "step_delay": 10,
-    "seed_delay": 72,
-    "pw": RECIPE["pw"],
+    "seed_delay": 117,
+    "pw": RECIPE["pw"],          # 脉宽种子：规划器在 min_pw..max_pw 里搜，命令行 --pw 换种子
+    "min_pw": 150,
+    "max_pw": 260,
     "pulses": RECIPE["pulses"],
-    "cycle_shots": 400,
+    "cycle_shots": 500,
 }
 
 # 固件的硬边界（main/glitch_plan.h）：主机侧镜像，bounds() 用它挡命令行。
@@ -52,7 +57,7 @@ class BadBand(ValueError):
     """命令行给的带或预算不合法：不用问板子，现在就停，一发都别发。"""
 
 
-V_DEFAULT = 375
+V_DEFAULT = 354
 
 PACING = {
     "wait_card_s": 90,
@@ -89,6 +94,9 @@ def bounds(**over) -> dict:
                       f"（现在 {b['min_delay']}..{b['max_delay']} µs）")
     if b["pw"] < 1:
         raise BadBand(f"脉冲宽度必须 >= 1 µs（现在 {b['pw']}）")
+    if not 1 <= b["min_pw"] <= b["max_pw"] <= FW_MAX_TIME_US:
+        raise BadBand(f"脉宽带不合法：要求 1 <= min_pw <= max_pw"
+                      f"（现在 {b['min_pw']}..{b['max_pw']} µs）")
     if not 1 <= b["pulses"] <= FW_MAX_PULSES:
         raise BadBand(f"一发 1..{FW_MAX_PULSES} 个脉冲（现在 {b['pulses']}）")
     if b["cycle_shots"] < 1:
