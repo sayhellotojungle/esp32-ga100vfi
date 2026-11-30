@@ -13,8 +13,8 @@ FF 链分析与计划交叉验证用同作者的 ffcalc（独立实现，必须�
 
 | 功能 | ESP32-S3 GPIO |
 |---|---:|
-| I²C SDA → MP2888B SMBUS | 47 |
-| I²C SCL | 48 |
+| I²C SDA → MP2888B SMBUS | 6 |
+| I²C SCL | 7 |
 | `PEX_RST`（开漏，**只拉低或释放**） | 10 |
 | UART0 TX / RX（控制台 115200 8N1） | 43 / 44 |
 | GND ↔ 显卡 GND | 直接接一根线 |
