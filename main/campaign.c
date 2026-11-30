@@ -14,14 +14,10 @@
 #define CAMPAIGN_MAX_BATCH    10000
 #define MANUAL_TIMEOUT_US    INT64_C(120000000)
 #define RETRY_DELAY_US       INT64_C(400000)
-/* A lost verdict says the card left PCIe; it says nothing about dip depth. It used to be
- * charged to `over`, which made the ladder climb *shallower* while every remaining shot was
- * fired at an absent card. Counted on its own now, and it cannot be ground forever either:
- * twice at one point, or three times in a row, ends the campaign (2026-11-20's post-mortem:
- * "lost -> one more shot -> poison"). */
+
 #define CAMPAIGN_MAX_LOST_POINT   2
 #define CAMPAIGN_MAX_LOST_STREAK  3
-/* Width of point_t.tried in codes (64 * 6.25 mV = 400 mV of search band). */
+
 #define LADDER_WINDOW_CODES       64
 
 typedef enum {
@@ -33,11 +29,7 @@ typedef struct {
     int vd, step, direction;
     int under, over, hit, lost, visit_tries;
     bool searching;
-    /* Ladder codes already fired at this point, bit (code - code_base). This exists because
-     * the VRM's LSB is 6.25 mV: a millivolt ladder can spend four shots on two coordinates
-     * (2026-11-26: 372/370/368/366 -> codes 60/59/59/59). Refusing to move onto a code we
-     * already judged is the difference between searching 14 coordinates and burning a batch.
-     * Only used when the band holds more than one code — see ladder_next_locked(). */
+
     uint64_t tried;
 } point_t;
 
@@ -45,9 +37,9 @@ typedef struct {
     bool running, goldilocks, awaiting_verdict, stop_requested, restore_ok;
     char phase[20];
     int delay, v_dip, v_code, step;
-    int codes_tried;                        /* distinct ladder codes this point has fired */
+    int codes_tried;
     int tries, valid, lost, nack, timeouts, under, over, hit;
-    int lost_streak;                          /* consecutive lost verdicts, any point */
+    int lost_streak;
     int best_delay, best_vdip;
     uint32_t session, attempt, sequence;
 } stat_t;
@@ -76,41 +68,22 @@ static void point_status_locked(void)
 {
     s_st.delay = s_cfg.delays[s_point];
     s_st.v_dip = s_points[s_point].vd;
-    /* The code is the coordinate; v_dip is only what the operator typed. Reporting both is
-     * what keeps a 2 mV "ladder" from being read back as four different shots (glitch_plan.h). */
+
     s_st.v_code = glitch_mv_to_code(s_points[s_point].vd);
     s_st.step = s_points[s_point].step;
 }
 
-/* ---- The ladder walks PMBus codes, not millivolts ----
- *
- * `step` stays in the millivolts the operator typed (it is what the console and the status
- * block echo), but every move is quantised through glitch_mv_to_code() with a floor of one
- * code. Without that, step=2 mV asks for 372 -> 370 -> 368 -> 366 and the VRM sees
- * code 60 -> 59 -> 59 -> 59: three shots spent, two coordinates covered. Codes already fired
- * at this point are skipped, because re-landing on one is the identical physical shot, not a
- * retry of a noisy measurement.
- */
 static int ladder_bit(int code, int lo)
 {
     const int idx = code - lo;
     return (idx >= 0 && idx < LADDER_WINDOW_CODES) ? idx : -1;
 }
 
-/* Millivolts to *fire* for a ladder position. A code we have not moved off keeps the number
- * the operator typed: code 60 is 372 mV and 375 mV at once, and re-deriving it as 375 would
- * split one physical coordinate across two entries in the ledger (verdicts.tsv and the
- * envelope's family key both index on the millivolts we asked for). */
 static int ladder_mv(const point_t *p, int code)
 {
     return code == glitch_mv_to_code(p->vd) ? p->vd : glitch_code_to_mv(code);
 }
 
-/* Returns the millivolts to fire next; *exhausted says every code between min_v and max_v has
- * already been fired at this point, which is a result, not a reason to keep shooting.
- * *new_direction may flip: when the requested direction runs into a code already fired (or
- * into the wall of the band), the honest move is the nearest untried code, which can be
- * behind us. */
 static int ladder_next_locked(const point_t *p, int direction, bool *exhausted,
                               int *new_direction)
 {
@@ -120,15 +93,12 @@ static int ladder_next_locked(const point_t *p, int direction, bool *exhausted,
 
     int codes = (s_cfg.step * GLITCH_MV_PER_CODE_NUM +
                  GLITCH_MV_PER_CODE_DEN / 2) / GLITCH_MV_PER_CODE_DEN;
-    if (codes < 1) codes = 1;                       /* one code is the smallest real step */
+    if (codes < 1) codes = 1;
     const int cur = glitch_mv_to_code(p->vd);
     if (hi < lo) return p->vd;
-    /* VD=MINV=MAXV is the hammer: one coordinate, fired again and again on purpose. "You
-     * already tried that" is not an answer to that request, so the whole walk is off. */
+
     if (hi == lo) return p->vd;
-    /* The mask only covers LADDER_WINDOW_CODES coordinates. A band wider than that is a
-     * coarse grid the operator is rotating through on purpose; keep the old clamp behaviour
-     * instead of pretending we know what has been tried. */
+
     if (hi - lo + 1 > LADDER_WINDOW_CODES) {
         int code = cur + direction * codes;
         if (code < lo) code = lo;
@@ -142,7 +112,6 @@ static int ladder_next_locked(const point_t *p, int direction, bool *exhausted,
     int bit = ladder_bit(cand, lo);
     if (bit < 0 || !(p->tried & (UINT64_C(1) << bit))) return ladder_mv(p, cand);
 
-    /* Nearest untried code in the requested direction, then coming back the other way. */
     for (int pass = 0; pass < 2; pass++) {
         const int dir = pass ? -direction : direction;
         for (int code = cur + dir * codes; code >= lo && code <= hi; code += dir) {
@@ -204,6 +173,8 @@ bool campaign_cfg_validate(const campaign_cfg_t *cfg, char *error, size_t n)
         return config_error(error, n, "step must be 1..1000 mV");
     if (cfg->restore_wait_ms < 250 || cfg->restore_wait_ms > 60000)
         return config_error(error, n, "settle must be 250..60000 ms");
+    if (cfg->keep != 0 && cfg->keep != 1)
+        return config_error(error, n, "keep must be 0 or 1");
     for (int i = 0; i < cfg->ndelays; i++) {
         const int voltages[] = { cfg->vd, cfg->min_v, cfg->max_v };
         for (unsigned j = 0; j < sizeof voltages / sizeof voltages[0]; j++) {
@@ -247,8 +218,7 @@ bool campaign_start(const campaign_cfg_t *cfg)
     uint32_t session;
     do { session = esp_random(); } while (!session || session == previous_session);
     s_cfg = *cfg;
-    // Nothing to pick per run any more: every shot is judged by the host, so a
-    // rejected or busy request cannot leave a stale verdict mode behind either.
+
     memset(&s_st, 0, sizeof s_st);
     s_st.running = true; s_st.restore_ok = true;
     s_st.session = session;
@@ -310,7 +280,7 @@ static void finish_locked(const char *phase, bool success)
 {
     s_st.awaiting_verdict = false;
     s_pending = false;
-    if (!success && s_dirty) {
+    if (!success && s_dirty && !s_cfg.keep) {
         snprintf(s_finish_phase, sizeof s_finish_phase, "%s", phase);
         s_state = ST_RESTORE;
         phase_locked("restoring");
@@ -327,7 +297,7 @@ static int point_budget_locked(void)
         return s_cfg.max_attempts / s_cfg.ndelays +
                (s_point < s_cfg.max_attempts % s_cfg.ndelays);
     if (s_cfg.ndelays == 1) return 0;
-    // An unlimited grid rotates, retaining each point's adaptive state.
+
     return s_cfg.batch > 20 ? s_cfg.batch : 20;
 }
 
@@ -359,14 +329,13 @@ static void outcome_locked(oracle_t verdict)
     point_t *p = &s_points[s_point];
     if (verdict == ORACLE_LOST) s_st.lost++;
     else s_st.valid++;
-    /* Only a reading that came back says anything about depth. The streak is per run of
-     * verdicts, so one judged shot between two losses does not buy a third lost. */
+
     if (verdict != ORACLE_LOST) s_st.lost_streak = 0;
     switch (verdict) {
     case ORACLE_GOLDILOCKS:
         s_st.hit++; s_st.goldilocks = true;
         s_st.best_delay = s_st.delay; s_st.best_vdip = s_st.v_dip;
-        // Preserve the successful card state: no reset and no VRM hand-back.
+
         finish_locked("done", true);
         return;
     case ORACLE_HIT:
@@ -376,11 +345,7 @@ static void outcome_locked(oracle_t verdict)
     case ORACLE_UNDER: s_st.under++; p->under++; break;
     case ORACLE_OVER:  s_st.over++; p->over++; break;
     case ORACLE_LOST:
-        /* 0.5.5: this used to be `p->over++`. A card that left PCIe is not evidence that the
-         * dip was too deep: the ladder climbed shallower on every lost, and the shots kept
-         * going out at a card nobody could read (2026-11-20: three lost rounds, each with
-         * tries=2 — one judged lost and one nobody ever judged, docs/UNLOCK_AND_POISON.md §四). It now moves
-         * nothing and stops the campaign instead. */
+
         p->lost++; s_st.lost_streak++;
         if (p->lost >= CAMPAIGN_MAX_LOST_POINT ||
             s_st.lost_streak >= CAMPAIGN_MAX_LOST_STREAK) {
@@ -392,7 +357,7 @@ static void outcome_locked(oracle_t verdict)
     if (p->searching && p->under + p->over + p->hit >= s_cfg.batch) {
         if (p->hit) p->searching = false;
         else if (p->under && p->over) {
-            p->step = p->step / 2 < 6 ? 6 : p->step / 2;   /* 6 mV = one code: nothing finer */
+            p->step = p->step / 2 < 6 ? 6 : p->step / 2;
         } else {
             int direction = p->under ? -1 : 1;
             if (p->direction && p->direction != direction)
@@ -401,9 +366,7 @@ static void outcome_locked(oracle_t verdict)
             bool exhausted = false;
             const int next = ladder_next_locked(p, direction, &exhausted, &p->direction);
             if (exhausted) {
-                /* Every code in [min_v,max_v] was fired at this delay. With a 6.25 mV LSB
-                 * that band is 14 coordinates, not the 81 that the millivolt range suggests —
-                 * so this point is done, and re-firing a duplicate is not searching. */
+
                 finish_locked("exhausted", false);
                 return;
             }
@@ -437,15 +400,13 @@ void campaign_poll(void)
 
     if (s_st.running) {
         if (s_state == ST_READY && now >= s_deadline && !report) {
-            // Stop/max checks happen before every physical attempt.
+
             if ((s_cfg.max_attempts && s_st.tries >= s_cfg.max_attempts) ||
                 s_st.attempt == UINT32_MAX) {
                 finish_locked("limit", false);
             } else {
                 campaign_args_for(&s_cfg, s_st.v_dip, s_st.delay, &args);
-                /* Record the coordinate as fired, so the ladder never spends another shot on
-                 * a code it already judged. Marked here and not at the move, because a write
-                 * that NACKs is retried at the same coordinate and was never judged. */
+
                 ladder_mark_locked(&s_points[s_point], s_st.v_dip);
                 s_st.tries++; s_st.attempt++;
                 s_points[s_point].visit_tries++;
@@ -457,12 +418,7 @@ void campaign_poll(void)
                 action = EXECUTE;
             }
         } else if (s_state == ST_SETTLE && now >= s_deadline) {
-            // The settle interval is the card's own boot window; after it the
-            // shot is only half-fired. Nothing on this board can tell whether the
-            // fuse block moved (docs/UNLOCK_AND_POISON.md §一: the SMBPBI
-            // endpoint never answered), so the campaign waits for the host.
-            // MANUAL_TIMEOUT_US is the budget for that; nobody answering counts
-            // the shot as timed out and infers no voltage direction.
+
             s_state = ST_WAIT_VERDICT;
             s_st.awaiting_verdict = true;
             s_deadline = now + MANUAL_TIMEOUT_US;
@@ -470,14 +426,7 @@ void campaign_poll(void)
         } else if (s_state == ST_WAIT_VERDICT && now >= s_deadline) {
             s_st.awaiting_verdict = false;
             s_st.timeouts++;
-            /* 0.5.0: the campaign ends here instead of taking the next coordinate.
-             * Nobody answering no longer means "the human is busy and will get to it";
-             * the agent is the judge and it is a process a human starts, so silence has
-             * exactly one meaning: the side that reads BAR0 is gone. Continuing would
-             * fire a fresh shot every 120 s at a card nobody is looking at -- with the
-             * usual max=60 that is up to two hours of blind fuse attempts, and a
-             * coordinate spent is a coordinate spent. Inferring no voltage direction was
-             * already the rule; this makes the campaign stop drawing coordinates too. */
+
             finish_locked("no-judge", false);
         }
         if (s_state == ST_RESTORE) {
@@ -532,17 +481,11 @@ void campaign_status_json(char *out, int n)
     if (s_mx) {
         xSemaphoreTake(s_mx, portMAX_DELAY);
         s = s_st;
-        /* Pointed at from the same lock so the count cannot mix two points' masks while the
-         * grid rotates. */
+
         s.codes_tried = ladder_tried_count(&s_points[s_point]);
         xSemaphoreGive(s_mx);
     }
-    // The status block is copied under the mutex so a verdict cannot interleave
-    // half-updated counters into /api/status.
-    // v_code is the coordinate that physically exists (6.25 mV/LSB); v_dip is the millivolt
-    // the operator typed. codes_tried says how much of [min_v,max_v] this point has spent —
-    // the band is 14 codes wide, so "tries=40" and "codes_tried=14" together are the whole
-    // story of a batch that looked like a search and was a re-run.
+
     snprintf(out, (size_t)n,
         "{\"running\":%s,\"phase\":\"%s\",\"delay\":%d,\"v_dip\":%d,\"v_code\":%d,"
         "\"codes_tried\":%d,"

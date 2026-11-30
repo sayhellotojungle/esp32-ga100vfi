@@ -1,6 +1,0 @@
-#pragma once
-#include "FreeRTOS.h"
-typedef struct mock_mutex *SemaphoreHandle_t;
-SemaphoreHandle_t xSemaphoreCreateMutex(void);
-BaseType_t xSemaphoreTake(SemaphoreHandle_t,TickType_t);
-BaseType_t xSemaphoreGive(SemaphoreHandle_t);

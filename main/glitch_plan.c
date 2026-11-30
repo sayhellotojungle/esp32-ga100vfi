@@ -7,14 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* VOUT_COMMAND: 6.25 mV/LSB. Public because a search that steps in millivolts can step twice
- * through the same physical coordinate — see glitch_plan.h. The timeline below and the
- * campaign ladder must agree on this one rounding, so there is exactly one definition. */
 int glitch_mv_to_code(int mv) { return (int)(((int64_t)mv * 16 + 50) / 100); }
 
-/* Nearest millivolt that rounds back to `code`: (code*100+8)/16. glitch_mv_to_code() of this
- * value is `code` for every code in the legal range, which is what makes it safe to store a
- * ladder position as millivolts at all (test/test_campaign.c pins it). */
 int glitch_code_to_mv(int code) { return (int)(((int64_t)code * 100 + 8) / 16); }
 
 int glitch_codes_apart(int mv_a, int mv_b) { return glitch_mv_to_code(mv_a) - glitch_mv_to_code(mv_b); }
@@ -132,7 +126,7 @@ void glitch_args_finalize(glitch_args_t *a, uint32_t pmbus_write_us)
     int64_t floor = pmbus_write_us ? pmbus_write_us : 1;
     if (pw < floor) pw = floor;
     if (gap < floor) gap = floor;
-    // Invalid input stays rejectable by validate instead of overflowing.
+
     a->pw = (int)(pw > INT_MAX ? INT_MAX : pw);
     a->gap = (int)(gap > INT_MAX ? INT_MAX : gap);
 }
@@ -140,7 +134,7 @@ void glitch_args_finalize(glitch_args_t *a, uint32_t pmbus_write_us)
 static bool append(gstep_t *st, int *ns, int64_t t, uint8_t act, int arg)
 {
     if (*ns >= GLITCH_MAX_STEPS || t < INT32_MIN || t > INT32_MAX) return false;
-    st[(*ns)++] = (gstep_t){ (int32_t)t, act, arg, 0 };   // flags 由调用方按需再置位（GA_ANCHOR）
+    st[(*ns)++] = (gstep_t){ (int32_t)t, act, arg, 0 };
     return true;
 }
 
@@ -149,13 +143,10 @@ int glitch_build(const glitch_args_t *a, gstep_t *st, int max_steps, int32_t *ou
     if (!st || max_steps <= 0 || !glitch_args_validate(a, NULL, 0) ||
         a->pw <= 0 || a->gap <= 0) return -1;
 
-    // Never expose a partial plan lacking restoration steps to the caller.
     gstep_t plan[GLITCH_MAX_STEPS];
     int ns = 0;
 #define ADD(t, act, arg) do { if (!append(plan, &ns, (t), (act), (arg))) return -1; } while (0)
-    // Early-dip plans (first < -1000 us) must anchor the fault-clear, VMIN and
-    // reset-assert block BEFORE the dip, so the rail is already deep when the
-    // card boots out of reset. Standard plans keep the original -2100 anchor.
+
     int64_t first = (int64_t)a->td - a->delay;
     int64_t prep_base = (first < -1000) ? first - 1100 : -2100;
     ADD(prep_base, GA_CLR, 0);
@@ -168,7 +159,7 @@ int glitch_build(const glitch_args_t *a, gstep_t *st, int max_steps, int32_t *ou
     int64_t t = (int64_t)a->td - a->delay;
     for (int p = 0; p < a->pulses; p++) {
         ADD(t, GA_VOUT, mv_to_code(a->vd));
-        if (p == 0) plan[ns - 1].flags |= GA_ANCHOR;   // 见 glitch_plan.h 的 GA_ANCHOR
+        if (p == 0) plan[ns - 1].flags |= GA_ANCHOR;
         train_end = t + a->pw;
         ADD(train_end, GA_VOUT, mv_to_code(a->vr));
         t += (int64_t)a->pw + a->gap;

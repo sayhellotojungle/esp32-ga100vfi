@@ -1,156 +1,98 @@
-# 构建与运行
+# 构建
 
-本文给出可复现的构建入口。`firmware/` 附带 arduino-cli（Arduino-ESP32 3.3.11，`FlashSize=16M,PSRAM=opi`）交叉编译的镜像；版本、构建串与哈希以 `firmware/RELEASE.json` 为准，逐版验证结果见 [../CHANGELOG.zh-CN.md](../CHANGELOG.zh-CN.md)。
-
-所有命令默认在项目根目录执行。
-
-## 1. 工具链与版本
+`main/` 是固件唯一维护源，`arduino/ga100vfi/` 里的 `.c/.h` 是同步副本（git 忽略）。
+`main/webui.h` 是 `main/webui.html` 的生成物。改了源文件就重新生成，别改副本。
 
 | 用途 | 要求 |
 |---|---|
-| 离线 C 测试 | 支持 C11 的 GCC 或 Clang；测试通过外设替身运行，不连接设备 |
-| Python 工具及测试 | Python 3.10+；实际串口访问另外需要 `pyserial>=3.5` |
-| ESP-IDF 固件 | 目标 API 基线为 ESP-IDF 5.3，芯片目标 `esp32s3` |
-| Arduino 固件 | Arduino-ESP32 3.x，且其内置 ESP-IDF 必须满足 5.3+ 的 API 基线 |
+| 固件（ESP-IDF 路径） | ESP-IDF 5.3，芯片目标 `esp32s3` |
+| 固件（Arduino 路径） | Arduino-ESP32 3.x（内置 ESP-IDF 需满足 5.3 API 基线） |
+| 主机端与测试 | Python 3.10+；判决需要 Linux 与插着目标卡的那台机器 |
 
-本项目使用的 `esp_driver_i2c` 和 `i2c_device_config_t.scl_wait_us` 已在官方 5.3 API 文档中核对。此核对不替代完整编译，也不意味着所有 Arduino 3.x 版本都满足条件。切换 SDK 大版本时应重新编译并核对配置。
+## 1. 版本闸门
 
-官方参考：[ESP-IDF 5.3 I²C](https://docs.espressif.com/projects/esp-idf/en/v5.3/esp32s3/api-reference/peripherals/i2c.html)、[Arduino-ESP32 发布说明](https://github.com/espressif/arduino-esp32/releases)。
+`main/board.h` 的 `GA_FW_VERSION`、`host/pyproject.toml` 的 `version`、
+`host/ga100vfi/policy.py` 的 `FW` 三处必须相等。开火前的闸门拿板子自报的
+`net.build` 首词与 `policy.FW` 比对，不一致直接停手；`tools/deploy.py` 在部署时就断言这件事。
+发版只改这三处。
 
-## 2. 先运行离线测试
-
-```sh
-python test/run_tests.py            # 需要本机有 C 编译器
-python test/run_tests.py --sanitizers
-```
-
-该入口编译并运行本机 C 测试，同时运行 Python 单元测试。C 测试用的是项目内的 RTOS/外设替身，不能证明真实驱动、Wi-Fi 或电气时序正确。测试环境与实际结果按版本记在 [../CHANGELOG.zh-CN.md](../CHANGELOG.zh-CN.md)。
-
-没有 C 编译器的工作站（例如只装 Python 的 Windows）用同一条命令把测试输入打包送到有 gcc 的 Linux 机器（判决机）上跑，判据不变：
-
-```bat
-set BENCH_HOST=<判决机IP>
-set BENCH_USER=<判决机用户>
-set BENCH_PW=<判决机口令>
-python tools/pack_src_tests.py --run
-```
-
-退出码即测试套件的退出码，可用于卡住发布。成功输出为 `OFFLINE REGRESSIONS PASSED`；`--sanitizers` 启用 ASan/UBSan（`ASAN_OPTIONS=detect_leaks=0`，替身故意保留伪 RTOS 句柄）。`python test/run_tests.py --python-only` 只跑主机端测试。
-
-更新网页或固件源文件后执行：
+## 2. 生成物
 
 ```sh
-python tools/gen_webui.py
-python tools/sync_arduino.py
+python3 tools/gen_webui.py        # 改了 main/webui.html 之后
+python3 tools/sync_arduino.py     # 改了 main/*.c|h 或 partitions.csv 之后
+python3 tools/sync_arduino.py --check    # 只校验副本是否与源一致
 ```
 
-`main/` 是固件维护源。不要只修改 Arduino 目录中的副本，否则下一次同步会覆盖这些修改。
-
-## 3. ESP-IDF 构建
-
-先按 Espressif 的安装说明安装所选 SDK，并进入已加载 `export.sh` / `export.ps1` 的终端。
+## 3. ESP-IDF
 
 ```sh
 idf.py -B build-idf set-target esp32s3
 idf.py -B build-idf build
+idf.py -B build-idf -p <串口> flash monitor        # COM7 / /dev/ttyACM0
 ```
 
-默认配置文件只在生成配置时提供默认值。已有 `sdkconfig` 中的设置不会因为修改 defaults 就自动全部改变；请通过 `idf.py menuconfig` 核对配置，或使用独立的 SDKCONFIG 和构建目录。
+分区表用仓库根的 `partitions.csv`：16 MB flash，两个各 3 MiB 的 OTA 应用分区。
+从旧分区布局升级必须串口完整刷写一次（bootloader + 分区表 + app），OTA 改不了分区表。
+控制台是 UART0 115200 8N1。判决方有两条等价通道：HTTP，以及同一根 UART0
+（`@S` 打印一份与 `/api/status` 同形状的 JSON，`@C start|stop|status`、`@V`、`@A`
+与 HTTP 那几个端点一一对应）。
 
-本版默认使用 16 MB Flash 和项目根目录的 `partitions.csv`，含两个各 3 MiB 的 OTA 应用分区。沿用旧配置时，需核对 Flash 大小与自定义分区表，执行 `idf.py -B build-idf fullclean` 后重新配置、构建。首次切换到本版分区布局，需要通过串口完整刷写 bootloader、分区表和应用；仅 OTA 应用无法更改旧分区布局。
-
-明确选择正确串口后，才运行刷写命令，例如：
+## 4. Arduino
 
 ```sh
-idf.py -B build-idf -p <串口> flash monitor
+python3 tools/sync_arduino.py
+arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=custom" \
+    --build-path build-arduino --warnings all arduino/ga100vfi
+arduino-cli upload -p <串口> --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=custom" \
+    --input-dir build-arduino arduino/ga100vfi
 ```
 
-串口参数按实际设备填写（Windows 形如 `COM7`，Linux 通常是 `/dev/ttyUSB0` 或 `/dev/ttyACM0`）。UART0 控制台为 115200、8N1。无自动复位线路的 TTL 适配器，需要按板卡自身的下载模式操作说明手动进入 bootloader。
+IDE 里等价选项：Board = ESP32S3 Dev Module、Flash Size = 16 MB、PSRAM = OPI PSRAM
+（N16R8 模组）、Partition Scheme = Custom、USB CDC On Boot = Disabled（控制台走 UART0）。
 
-## 4. Arduino 构建
+`PartitionScheme=custom` 必须显式写。core 3.3.x 在 sketch 目录里放了 `partitions.csv` 时会顺带用它，
+但报的占用上限仍是 `boards.txt` 里的静态值；一旦那次构建看不到这个文件，就会静默退回 1.2 MB
+的默认表，两个 OTA 槽直接消失。真实上限是 `partitions.csv` 里的 3 MiB 槽位（当前 app 903 KB
+≈ 28.7%），CLI 打的百分比不要拿来判断余量。
 
-先运行同步，再打开 `arduino/ga100vfi/ga100vfi.ino`。IDE 选项：
+## 5. OTA 升级
 
-- Board：ESP32S3 Dev Module。
-- Flash Size：16 MB；PSRAM：OPI PSRAM，对应 N16R8 模组。
-- USB CDC On Boot：Disabled，使用本项目的 UART0 控制台。
-
-同步脚本同时复制项目的 `partitions.csv` 到 sketch，供 Arduino 使用自定义分区布局。
-
-Arduino CLI 的普通构建入口：
+只上传该次构建的**应用镜像**（`build-idf/esp32_ga100vfi.bin` 或
+`build-arduino/ga100vfi.ino.bin`），不要传 bootloader、分区表或 merged image。
 
 ```sh
-python tools/sync_arduino.py
-arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" --build-path build-arduino --warnings all arduino/ga100vfi
+python3 -m ga100vfi flash --board http://<设备IP> --img build-idf/esp32_ga100vfi.bin
 ```
 
-上传必须使用与该次构建一致的板卡选项和正确串口：
+这条命令上传之后回读 `net.build` 并打印，版本号对不上就别接着打。
+自动流程在跑时 OTA 会被拒绝（返回冲突），先让它收工。
+
+## 6. 主机包与离线测试
 
 ```sh
-arduino-cli upload -p <串口> --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" --input-dir build-arduino arduino/ga100vfi
+sudo pip install -e host            # 或 PYTHONPATH=host python3 -m ga100vfi …
+sudo pip install -e "host[serial]"  # 要 --port 走串口时才需要（pyserial）
+python3 -m ga100vfi --help
+python3 -m unittest discover -s host/tests     # 不碰硬件：判决、搜索、流程、熔丝计划
 ```
 
-上传命令不会自动编译，须确认指定目录来自本次成功构建。若当前 core 的选项名称不同，以 `arduino-cli board details --fqbn esp32:esp32:esp32s3` 输出为准；不得使用旧构建目录中的二进制代替重新构建。
+测试用的替身是假熔丝控制器、假板子（HTTP 与串口各一套），覆盖的是判据与闸门：毒态是否
+立刻停手、五检少一项还算不算窗口、命中之后是否彻底收手、计划过不过 crosscheck、串口
+那头发出去的命令行是不是固件 `protocol.c` 认的那一份。
 
-CLI 参数参考：[compile](https://arduino.github.io/arduino-cli/1.4/commands/arduino-cli_compile/)、[upload](https://arduino.github.io/arduino-cli/1.4/commands/arduino-cli_upload/)。
+把 `host/` 装到判决机：
 
-### 4.1 发布打包与门禁
-
-依次通过才算一版：
-
-```sh
-python tools/sync_arduino.py
-arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" --build-path build-arduino arduino/ga100vfi
-python tools/package_firmware.py --prune     # 按 main/board.h 的版本打包 firmware/，写 firmware/RELEASE.json
-python tools/package_firmware.py --check     # 发布的镜像必须来自当前固件源码
-python tools/pack_src_tests.py --run         # 判决机上 OFFLINE REGRESSIONS PASSED
-python tools/deploy_bench.py                 # 三处版本号一致 + 脚本语法 + 红线防护在位
-python tools/gen_manifest.py                 # 重新生成 MANIFEST.sha256
-python tools/gen_manifest.py --check
+```bat
+set BENCH_HOST=<判决机IP> && set BENCH_USER=<登录名> && set BENCH_PW=<口令>
+python tools/deploy.py
 ```
 
-`tools/package_firmware.py` 会拒绝两种情况：app 镜像里印出的构建串与 `main/board.h` 的版本号不符（说明编译的是旧目录），以及 `firmware/` 里的镜像与当前固件源码摘要不符（说明改了源码没重编）。`firmware/RELEASE.json` 保存版本、构建串、每个镜像的 sha256、源码摘要与构建时的 git 状态；`git.dirty` 为真表示打包时工作树相对记录的提交有改动，该镜像不应视为那次提交的可复现产物。
+## 7. 工具
 
-## 5. Python 主机包
-
-建议在虚拟环境中安装：
-
-```sh
-python -m venv .venv
-```
-
-Windows PowerShell 激活：
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
-
-Linux/macOS 激活：
-
-```sh
-. .venv/bin/activate
-```
-
-安装与帮助：
-
-```sh
-python -m pip install -e host
-python -m ga100vfi --help
-python -m ga100vfi attempt --help
-python -m ga100vfi campaign --help
-python host/ga100vfi_agent.py --help
-```
-
-`--port` 放在 `attempt`、`campaign` 或 `revert` 子命令之后；没有单独的 `status` 子命令。串口状态使用固件控制台的 `v`。`attempt`、`revert` 使用串口；`classify`、`baseline` 及主机 `campaign` 的判决部分依赖 Linux PCI sysfs/BAR0。
-
-`ga100vfi_agent.py` 接受板卡 URL、`--bdf`、`--poll`、`--timeout`。它只处理明确处于 `awaiting_verdict` 状态的手动/主机模式自动流程，启动代理本身不会启动新流程。BDF 必须根据本机实际 PCI 设备确定；读取或修改 PCI 配置的权限由系统决定。代理与固件需一起升级到带 session/attempt 的协议版本。
-
-## 6. 网页与 OTA
-
-页面地址默认是 `http://192.168.4.1/`；也可使用串口日志打印的 STA 地址。网页内包含状态、日志、命令、流程参数、当前轮判决、Wi-Fi 设置和 OTA 入口。
-
-OTA 需要设备上实际使用的分区表中存在可用的备用 OTA app 分区。本版 `partitions.csv` 提供 `ota_0` 和 `ota_1` 两个 3 MiB 应用分区；旧设备首次升级应先完成串口完整刷写。没有备用分区时接口会明确拒绝。
-
-只上传该次构建产生的**应用固件**：Arduino 通常为 `ga100vfi.ino.bin`；ESP-IDF 为应用项目的 `.bin`。不要上传 bootloader、分区表或 merged image。应用文件还必须能放入备用分区，OTA 成功与实板运行正确是不同的验证项。
-
-OTA 和 Wi-Fi 凭据写入必须等待硬件空闲、自动流程停止。接口忙时返回冲突，不会与正在执行的硬件命令并发写入。
+| 工具 | 作用 |
+|---|---|
+| `tools/deploy.py` | 断言版本一致 → `py_compile` 全部主机代码 → 打包 `host/` 装到判决机 → 装完再自检一次 |
+| `tools/gen_webui.py` | `main/webui.html` → `main/webui.h`（`WEBUI_HTML[]`） |
+| `tools/sync_arduino.py` | `main/*.c\|h` + `partitions.csv` → sketch 目录 |
+| `tools/attach_identity.py` | 给 ffcalc 的 dump 补上无驱动主机读不到的身份字段（uuid/fingerprint） |

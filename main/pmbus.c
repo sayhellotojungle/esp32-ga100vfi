@@ -1,13 +1,5 @@
-// PMBus / I2C bridge for the MP2888B @ 0x25.
-//
-// IDF v5 i2c_master (DMA) driver; bus speed runtime-switchable (@F), default
-// from Kconfig (1 MHz: the reference rig's timing baseline — a 16-bit PMBus
-// write is 36 us instead of 90 us at 400 kHz, and `delay` in the reference
-// recipe is calibrated against that). The card's SMBus pull-ups are only
-// specified for 400 kHz, so every bring-up *proves* the rate with a read-only
-// probe and steps down 1 MHz -> 400 kHz -> 100 kHz if the bus will not take it.
-// Pull-up verification and the unpowered-card ESD-clamp discriminator follow
-// detect.c.
+
+
 #include "pmbus.h"
 
 #include <stdio.h>
@@ -18,8 +10,6 @@
 
 #include "console.h"
 
-// Route command-path diagnostics into the web log ring too (see console.c).
-// The IRAM bit-bang path never printfs, so this costs nothing there.
 #define printf(...) console_printf(__VA_ARGS__)
 
 #include "driver/gpio.h"
@@ -42,12 +32,9 @@ static uint32_t s_effective_baud = GA_BAUD_HZ;
 static bool s_up;
 static bool s_scl_held;
 
-// Fastest first; a failed bring-up probe falls through to the next entry.
 static const uint32_t k_baud_ladder[] = { 1000000u, 400000u, 100000u };
 #define BAUD_LADDER_N (sizeof k_baud_ladder / sizeof k_baud_ladder[0])
-// Fastest rate that ever probed OK this boot (0 = not constrained yet). Kept
-// across pmbus_down() so a downgraded bus is not re-probed -- and re-NACKed --
-// on every bring-up; `@F` re-arms it with an explicit request.
+
 static uint32_t s_ceiling;
 static bool s_downgrade_reported;
 
@@ -55,16 +42,12 @@ uint32_t pmbus_baud_hz(void) { return s_effective_baud; }
 uint32_t pmbus_requested_baud_hz(void) { return s_baud; }
 uint32_t pmbus_write_us(void) { return glitch_pmbus_w_us(s_effective_baud); }
 
-// ------------------------------------------------------------------ pins
 static void pin_input_no_pull(int pin)
 {
     gpio_set_direction(pin, GPIO_MODE_INPUT);
     gpio_set_pull_mode(pin, GPIO_FLOATING);
 }
 
-// Discharge the line, release it against the ~45k internal pull-down and
-// read back: a real external pull-up (a few kOhm) wins and reads high; a
-// bare line stays low. Same trick as detect.c.
 static bool external_pullup(int pin)
 {
     gpio_set_direction(pin, GPIO_MODE_OUTPUT_OD);
@@ -78,7 +61,6 @@ static bool external_pullup(int pin)
     return high;
 }
 
-// ------------------------------------------------------------------- bus
 static void bus_teardown(void)
 {
     if (s_dev) { i2c_master_bus_rm_device(s_dev); s_dev = NULL; }
@@ -103,14 +85,7 @@ static bool bus_open(uint32_t hz, bool use_pulls)
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = PMBUS_ADDR,
         .scl_speed_hz = hz,
-        // Clock-stretch budget, PER CLOCK. 10 ms (the IDF default this file used) is not
-        // a timeout, it is a licence to block: a 4-byte VMIN write is ~40 clocks, so a
-        // controller that stretches every clock -- which is exactly what MP2888B does
-        // while the card tries to boot out of the dip -- can hold one transaction for
-        // 400 ms. Our own profile says a healthy step takes 93-94 us, so 2 ms is already
-        // ~20x the real figure and it keeps the worst case under the glitch watchdog.
-        // A bus that genuinely needs more stretching fails the bring-up probe and steps
-        // down the baud rate, which is the designed behaviour for a slow bus.
+
         .scl_wait_us = 2000,
     };
     if (i2c_master_bus_add_device(s_bus, &dcfg, &s_dev) != ESP_OK) {
@@ -120,12 +95,6 @@ static bool bus_open(uint32_t hz, bool use_pulls)
     return true;
 }
 
-// Read-only liveness probe. STATUS_CML (0x7E) is a plain read with no side
-// effects (CLEAR_FAULTS is 0x03), so it is safe before any command, and three
-// consecutive ACKs mean the bus sustains this rate rather than one lucky
-// transaction. A rate that cannot be proven is worse than a slow one: the
-// timeline's pulse widths are floored at pmbus_write_us(), so a silent
-// downgrade after the plan is built would stretch every dip edge.
 static bool bus_probe(void)
 {
     for (int i = 0; i < 3; i++) {
@@ -164,8 +133,6 @@ bool pmbus_up(void)
         }
     }
 
-    // Ceiling: 100 kHz on slow 45k pull-ups, and never above the fastest rate
-    // that already proved itself this boot.
     uint32_t want = s_baud;
     if (use_pulls && want > 100000u) want = 100000u;
     if (s_ceiling && want > s_ceiling) want = s_ceiling;
@@ -207,28 +174,17 @@ bool pmbus_set_baud(unsigned long hz)
 {
     if (hz != 100000 && hz != 400000 && hz != 1000000) return false;
     s_baud = (uint32_t)hz;
-    s_ceiling = (uint32_t)hz;      // an explicit request re-arms the ladder
+    s_ceiling = (uint32_t)hz;
     s_downgrade_reported = false;
     s_effective_baud = (uint32_t)hz;
     if (s_up) pmbus_down();
     return true;
 }
 
-// ------------------------------------------------------------- timeline guard
-// Inside a running timeline a bus that has gone down must fail that write, not be
-// brought back up: pmbus_up() re-detects pull-ups, then walks the baud ladder with a
-// probe and a teardown per rate. That is the only path reachable from a timeline step
-// that is long enough to trip the 250 ms glitch watchdog, and a long recovery there is
-// a lie anyway -- the shot is already gone, and a restarted board loses every shot the
-// campaign still had. So the timeline reports the failure and the caller recovers.
 static bool s_seq;
 void pmbus_seq_begin(void) { s_seq = true; }
 void pmbus_seq_end(void) { s_seq = false; }
 
-// The one step that may still take the long way round: after an intentional SCL hold the
-// plan has already waited seconds, so bringing the bus back here costs nothing the shot
-// was not going to lose anyway -- and without it, every step after GA_SCL_REL in a
-// hold_ms>0 plan would fail on a bus we ourselves took down.
 bool pmbus_seq_reopen(void)
 {
     bool was = s_seq, ok;
@@ -238,10 +194,6 @@ bool pmbus_seq_reopen(void)
     return ok;
 }
 
-// ------------------------------------------------------------------ pmbus
-// Hot path for the IRAM timeline: pmbus_up() returns immediately once the
-// bus is established (flash cache is on during the sequence; only the
-// no-cache-disabled invariant matters, and no flash op runs mid-sequence).
 IRAM_ATTR bool pmbus_w(uint8_t reg, const uint8_t *d, int n)
 {
     if (n < 0 || n > 3 || (n && !d)) return false;
@@ -299,13 +251,9 @@ bool pmbus_raw_read(uint8_t addr, uint8_t *buf, int n)
     return ok;
 }
 
-// ---------------------------------------------------------------- pex_rst
 void pex_init(void)
 {
-    // Open-drain output, idle level 1 == hi-Z: can only ever sink current.
-    // Preset the output latch (resets to 0) BEFORE switching to OD so the
-    // direction flip cannot briefly drive the 1V8 net low; then OD mode:
-    // level 0 sinks, level 1 is hi-Z, push-pull high is unreachable.
+
     gpio_set_direction(PIN_PEX_RST, GPIO_MODE_INPUT);
     gpio_set_pull_mode(PIN_PEX_RST, GPIO_FLOATING);
     pex_hold(false);
@@ -313,14 +261,6 @@ void pex_init(void)
     gpio_set_level(PIN_PEX_RST, 1);
 }
 
-// Used from the hardware-timer ISR as well as the command task. Direct latch
-// writes stay IRAM-safe and preserve the pad's permanently open-drain mode.
-//
-// The stamp is what makes the manual-hold red line real code instead of prose: 'j'
-// holds PEX_RST with no upper bound, and on 2026-11-21 a 10 s manual hold was followed
-// by a machine that needed a power cycle. pex_guard_task() below now force-releases any
-// hold longer than GA_PEX_MAX_HOLD_MS, so "we never hold reset longer than N seconds"
-// no longer depends on whoever typed the command.
 static volatile int64_t s_pex_low_since;
 
 void IRAM_ATTR pex_hold(bool low)
@@ -335,7 +275,6 @@ void IRAM_ATTR pex_hold(bool low)
     s_pex_low_since = low ? esp_timer_get_time() : 0;
 }
 
-// How long PEX_RST has been held low right now (0 while released).
 int64_t pex_held_us(void)
 {
     int64_t t0 = s_pex_low_since;
@@ -352,16 +291,13 @@ void pmbus_scl_hold(bool low)
         gpio_set_level(PIN_I2C_SCL, 0);
         s_scl_held = true;
     } else {
-        if (!s_scl_held) return;  // do not disable SCL on a live hardware bus
+        if (!s_scl_held) return;
         pin_input_no_pull(PIN_I2C_SCL);
         s_scl_held = false;
     }
 }
 
-// -------------------------------------------------------------- serial @"
-// Bit-bang probe with SDA/SCL roles swapped (detect.c discriminator for a
-// crossed pair, which hardware I2C cannot see). ~25 kHz.
-#define BB_SDA     PIN_I2C_SCL   // swapped
+#define BB_SDA     PIN_I2C_SCL
 #define BB_SCL     PIN_I2C_SDA
 #define BB_HALF_US 20
 
@@ -379,11 +315,11 @@ static bool bb_scl_high(void)
 
 static bool bb_probe(uint8_t addr)
 {
-    if (!gpio_get_level(BB_SDA) || !gpio_get_level(BB_SCL)) return false;   // bus not idle
+    if (!gpio_get_level(BB_SDA) || !gpio_get_level(BB_SCL)) return false;
     bool ok = false;
     bb_rel(BB_SDA); bb_rel(BB_SCL);
     esp_rom_delay_us(BB_HALF_US);
-    bb_low(BB_SDA);                       // START
+    bb_low(BB_SDA);
     esp_rom_delay_us(BB_HALF_US);
     bb_low(BB_SCL);
     esp_rom_delay_us(BB_HALF_US);
@@ -397,7 +333,7 @@ static bool bb_probe(uint8_t addr)
         bb_low(BB_SCL);
         esp_rom_delay_us(BB_HALF_US);
     }
-    // Address ACK, followed by a complete data byte and a master NACK.
+
     bb_rel(BB_SDA);
     esp_rom_delay_us(BB_HALF_US);
     bb_rel(BB_SCL);
@@ -416,7 +352,7 @@ static bool bb_probe(uint8_t addr)
         bb_low(BB_SCL);
         esp_rom_delay_us(BB_HALF_US);
     }
-    bb_rel(BB_SDA);                       // NACK the one-byte read
+    bb_rel(BB_SDA);
     esp_rom_delay_us(BB_HALF_US);
     bb_rel(BB_SCL);
     if (!bb_scl_high()) goto stop;
@@ -433,7 +369,7 @@ stop:
     esp_rom_delay_us(BB_HALF_US);
     bb_rel(BB_SDA);
     esp_rom_delay_us(BB_HALF_US);
-    bb_rel(BB_SCL);                       // release both pins on every exit
+    bb_rel(BB_SCL);
     return ok;
 }
 
@@ -441,7 +377,7 @@ static void bb_scan(void)
 {
     pmbus_down();
     bb_rel(BB_SDA); bb_rel(BB_SCL);
-    char reply[400];  // prefix + all 112 scanned addresses + terminator
+    char reply[400];
     size_t used = (size_t)snprintf(reply, sizeof reply,
                                  "bit-bang scan, SDA=%d SCL=%d (swapped):", BB_SDA, BB_SCL);
     bool found = false;
@@ -476,8 +412,7 @@ void pmbus_cmd(char *line)
         errno = 0;
         unsigned long hz = strtoul(line + 1, &end, 10);
         if (end != line + 1 && !errno && !*skip_space(end) && pmbus_set_baud(hz)) {
-            // Report what the bus actually took, not what was asked for: the
-            // rate is proven by a read-only probe during bring-up.
+
             if (!pmbus_up()) printf("I2C baud %lu: no ack\n", hz);
             else if (pmbus_baud_hz() != hz)
                 printf("I2C baud %lu unusable, running at %lu Hz\n",
@@ -510,7 +445,7 @@ void pmbus_cmd(char *line)
     if (!pmbus_up()) { printf("I2C ERR bus unavailable or SCL held\n"); return; }
 
     if (op == 's') {
-        char reply[352];  // prefix + 112 three-character addresses + newline
+        char reply[352];
         size_t used = (size_t)snprintf(reply, sizeof reply, "I2C scan:");
         for (uint16_t a = 0x08; a < 0x78; a++) {
             if (i2c_master_probe(s_bus, a, I2C_TO_MS) == ESP_OK)
@@ -519,7 +454,7 @@ void pmbus_cmd(char *line)
         snprintf(reply + used, sizeof reply - used, "\n");
         printf("%s", reply);
     } else if (op == 'r' && nb == 3 && b[2] > 0 && b[2] <= 32) {
-        // @r AA CC N: read N bytes from register CC of address AA
+
         uint8_t d[32];
         bool ok = false;
         if (b[0] == PMBUS_ADDR) {
@@ -539,7 +474,7 @@ void pmbus_cmd(char *line)
             }
         }
         if (!ok) { printf("I2C ERR\n"); return; }
-        char reply[104];  // "I2C OK" + 32 hex bytes + newline + NUL
+        char reply[104];
         size_t used = (size_t)snprintf(reply, sizeof reply, "I2C OK");
         for (int i = 0; i < b[2]; i++)
             used += (size_t)snprintf(reply + used, sizeof reply - used, " %02x", d[i]);

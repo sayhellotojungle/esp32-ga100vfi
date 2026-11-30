@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
-"""Synchronize shared firmware/partitions into the Arduino sketch, or verify it."""
+"""Copy main/*.c|h + partitions.csv into the Arduino sketch (--check to verify)."""
 from pathlib import Path
 import argparse
 import sys
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)

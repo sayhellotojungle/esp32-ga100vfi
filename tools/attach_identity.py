@@ -1,42 +1,14 @@
-#!/usr/bin/env python3
-"""给 ffcalc 快照补上身份字段，让 `ffcalc verify` 真的能跑，而不是被跳过。
-
-为什么需要这一步：认卡的正规通道是 nvidia-smi 的 GPU UUID（`ffcalc ingest` 从
-`collected/bar0map.tsv` 第三列取）。这台判决机从来没装过 nvidia 驱动（无 nvidia-smi、
-无 nvidia.ko），UUID 通道不存在。而 `ffcalc capture` 走 sysfs resource0，它只写
-option_words/info/ff_rows，不写 fingerprint —— 于是 `ffcalc verify` 直接
-`FAIL: plan has no uuid/fingerprint; re-generate it`。那不是卡不对，是快照没身份。
-上一张卡（0.3.0）用的是 ffprobe.ko + `ffcalc ingest` 的快照，ingest 会算 fingerprint，
-verify 以 "belongs to card GPU-<fingerprint>" 通过（0.3.0 实机验证过）。
-本工具在 capture 路径上做同一件事。
-
-红线：fingerprint 是 `*_DEFECTIVE` 全字 + SBFE 位的烧写不变哈希，只能证明"烧前烧后是
-同一块 die"，**不能证明这是哪一张卡**——同批次卡的 defective 相同、出厂 SBFE 可为 1，
-指纹可与他人卡相同（README §2.5）。所以补完之后仍然必须：512 行两次独立读一致、
-`ga100vfi.burn crosscheck` 现场逐行回读目标行。UUID 通道一旦可用（装了驱动），
-必须回到 UUID 认卡。
-
-哈希实现不许自己写：输入名与算法全部取 ffcalc 自己的 `ingest.fingerprint()` 与它的
-map。map 里声明的 defective 字少一个、或 SBFE 缺失，就立即退出——输入集不同则哈希与
-规范不可比，那比没有身份更危险。
-
-usage（在判决机上、ffcalc 可 import 时）：
-    python3 tools/attach_identity.py card2/dump.json --bdf 0000:01:00.0 \
-            --ffcalc /root/ffcalc
-    python3 tools/attach_identity.py card2/dump.json --ffcalc /root/ffcalc --check
-"""
+"""Give an ffcalc dump the identity fields a driverless host cannot read."""
 import argparse
 import json
 import sys
 from pathlib import Path
 
-
 def load_ffcalc(ffc_calc_dir):
-    """Import ffcalc from an explicit directory; no silent fallback to a stub."""
     if ffc_calc_dir:
         sys.path.insert(0, str(Path(ffc_calc_dir).resolve()))
     try:
-        from ffcalc import ingest  # noqa: F401
+        from ffcalc import ingest
     except ImportError as exc:
         raise SystemExit(f"无法 import ffcalc（--ffcalc 给对了吗）：{exc}")
     try:
@@ -48,13 +20,7 @@ def load_ffcalc(ffc_calc_dir):
         raise SystemExit(f"ffcalc 校验失败：{exc}")
     return ingest
 
-
 def build_entries(dump, mmap):
-    """把 capture 快照还原成 ingest.fingerprint() 期望的 (name, addr, value) 输入集。
-
-    ingest 侧的名字是 `defective.<key>` 与 `info.secured_burn_feature_enable`；
-    capture 侧把值存在 option_words[key] / info[name] 里，名字一一对得上。
-    """
     words = dump.get("option_words") or {}
     info = dump.get("info") or {}
     missing = [k for k in mmap["defective"] if k not in words]
@@ -74,7 +40,6 @@ def build_entries(dump, mmap):
                          + "\n（重跑 ffcalc.capture，确认 map 声明的 defective 字与 SBFE 位都读到了）")
     return entries
 
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("dump", help="ffcalc.capture + mergeff 产出的快照 json（就地更新）")
@@ -91,7 +56,7 @@ def main():
     mmap = ingest.load_map()
 
     entries = build_entries(dump, mmap)
-    fp = ingest.fingerprint(entries)          # 算法来自 ffcalc，本工具不实现哈希
+    fp = ingest.fingerprint(entries)
     rows = dump.get("ff_rows") or {}
     print(f"指纹输入: {len(entries)} 项（map 声明 defective {len(mmap['defective'])} 字 + SBFE）")
     print(f"ffcalc.ingest.fingerprint = {fp}")
@@ -130,7 +95,6 @@ def main():
     print(f"写入 {path}: fingerprint={fp} source={args.source}")
     print("下一步：ffcalc gen（计划会带上 fingerprint）→ sim → verify → crosscheck")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

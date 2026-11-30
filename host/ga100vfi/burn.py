@@ -1,14 +1,3 @@
-"""GA100 fuse macro: window status, row capture, burn-plan cross-check, arm & burn.
-
-Verified on a CMP 170HX (10de:20c2): CMD_READ=1 loads FUSEDATA, CMD_PROGRAM=2 passes
-through WRITE_PROGRAM (FUSECTRL=0xE00C0000) back to IDLE within ~1 ms, SENSE_CTRL=3
-re-senses the control fuses while DSOV stays 0. Blank OTP rows read 0x00000000.
-FUSECTRL going 0xBADFxxxx means the controller is poisoned: stop touching BAR0 and
-cold-boot the machine.
-
-Everything hardware-facing is a (rd, wr) callable so the logic is testable offline
-(see host/tests/test_burn.py). CLI usage in README "烧写工具" section.
-"""
 from __future__ import annotations
 
 import argparse
@@ -18,14 +7,16 @@ import time
 
 FUSECTRL = 0x00820000
 FUSEADDR = 0x00820004
-FUSEDATA = 0x00820008          # read port (valid after CMD_READ)
-FUSEWDATA = 0x0082000C         # write port (record source for CMD_PROGRAM)
+FUSEDATA = 0x00820008
+FUSEWDATA = 0x0082000C
 FUSEDEBUG = 0x00820060
+PLM_DEBUGCTRL = 0x00820054
+FBP_DEFECTIVE_SHADOW = 0x008205CC
 BOOT0 = 0x00000000
 CRC_STATUS = 0x00820070
-EFP_STATUS = 0x00820078         # OPT_ENABLE_FUSE_PROGRAM
-DSOV_STATUS = 0x00820084        # OPT_DISABLE_SW_OVERRIDE
-SBFE_SHADOW = 0x00821108        # OPT_SECURED_BURN_FEATURE_ENABLE
+EFP_STATUS = 0x00820078
+DSOV_STATUS = 0x00820084
+SBFE_SHADOW = 0x00821108
 WDATA_WR_SECURE = 0x0082048C
 PLM_FUSE = 0x008200F4
 
@@ -37,11 +28,12 @@ FF_ROW_MIN, FF_ROW_MAX = 222, 486
 ROW_COUNT = 512
 PROGRAM_TIMEOUT_S = 10.0
 READ_TIMEOUT_S = 0.5
-
+DEBUGCTRL_RWL = 1 << 1
+RIR_ROWS = 8
+RIR_FBP_DEFECTIVE_ROW, RIR_FBP_DEFECTIVE_BIT = 26, 16
 
 def encode(chain: int, block: int, data: int) -> int:
     return (data & 0xFFFF) << 16 | (block & 0x3FF) << 6 | (chain & 0x1F)
-
 
 def decode(record: int) -> dict:
     if (record >> 5) & 1:
@@ -50,9 +42,88 @@ def decode(record: int) -> dict:
             "block": (record >> 6) & 0x3FF,
             "data": (record >> 16) & 0xFFFF}
 
+def rir_encode(abs_bit: int, value: int) -> int:
+    return (abs_bit & 0x3FFF) << 2 | (1 if value else 0) << 1 | 1
+
+def rir_decode(rec: int) -> dict:
+    return {"enabled": rec & 1, "value": (rec >> 1) & 1, "abs_bit": (rec >> 2) & 0x3FFF}
+
+def rir_slots(rows: dict) -> dict:
+    slots = []
+    for row in sorted(int(r) for r in rows):
+        value = int(rows[row] if not isinstance(rows[row], str) else int(rows[row], 0))
+        for half in (0, 1):
+            rec = (value >> 16) if half else (value & 0xFFFF)
+            slot = {"slot": row * 2 + half, "macro_row": row, "half": "hi" if half else "lo",
+                    "rec": rec, "free": rec == 0, "full": rec == 0xFFFF}
+            if rec:
+                d = rir_decode(rec)
+                slot.update(d)
+                slot["main_row"] = d["abs_bit"] >> 5
+                slot["main_bit"] = d["abs_bit"] & 31
+            slots.append(slot)
+    return {"slots": slots,
+            "free": [s["slot"] for s in slots if s["free"]],
+            "used": [s["slot"] for s in slots if not s["free"]]}
+
+def rir_fix_defective_fbps(mask: int) -> list:
+    out = []
+    for fbp in range(12):
+        if (mask >> fbp) & 1:
+            abs_bit = RIR_FBP_DEFECTIVE_ROW * 32 + RIR_FBP_DEFECTIVE_BIT + fbp
+            out.append({"fbp": fbp, "abs_bit": abs_bit,
+                        "record": "0x%04x" % rir_encode(abs_bit, 0)})
+    return out
+
+def rir_report(dump: dict, defective: int | None = None) -> list:
+    rows = {int(k): int(v if not isinstance(v, str) else int(v, 0))
+            for k, v in (dump.get("rows") or {}).items()}
+    info = rir_slots(rows)
+    lines = ["卡状态 DSOV=%s CRC=0x%02x  FUSEDEBUG 起点=0x%08x 收尾=%s  PLM@0x%08x=0x%08x"
+             % (dump.get("dsov", "?"), dump.get("crc", 0),
+                dump.get("fusedebug_before", 0),
+                "0x%08x" % dump["fusedebug_after"] if "fusedebug_after" in dump else "未读到",
+                PLM_DEBUGCTRL, dump.get("plm_debugctrl", 0))]
+    by_row = {}
+    for s in info["slots"]:
+        by_row.setdefault(s["macro_row"], []).append(s)
+    for macro_row in sorted(by_row):
+        parts = []
+        for s in by_row[macro_row]:
+            if s["free"]:
+                parts.append("slot%-2d 空" % s["slot"])
+            elif s["full"]:
+                parts.append("slot%-2d 已用 0xffff（整半字烧满）" % s["slot"])
+        else:
+                parts.append("slot%-2d 已用 0x%04x 强制%d @row%d:bit%d%s"
+                             % (s["slot"], s["rec"], s["value"], s["main_row"], s["main_bit"],
+                                "" if s["enabled"] else "（enable=0：占位不生效）"))
+        lines.append("   RIR row %d: 0x%08x  %s" % (macro_row, rows[macro_row], "  ".join(parts)))
+    if not rows:
+        lines.append("   （一行都没读到，见下面 error）")
+    lines.append("   空槽 %d / %d%s" % (len(info["free"]), RIR_ROWS * 2,
+                                   "（全空）" if not info["used"] else
+                                   "；已用槽 " + ",".join(str(s) for s in info["used"])))
+    if dump.get("error"):
+        lines.append("   [!!] %s" % dump["error"])
+    if defective is not None:
+        fixes = rir_fix_defective_fbps(defective)
+        lines.append("   fbp_defective=0x%03x（判死 FBP %s）。要把某几位从读法上改判成好的，"
+                     "一条记录一位：" % (defective, ",".join(str(f["fbp"]) for f in fixes) or "无"))
+        for f in fixes:
+            lines.append("      FBP%-2d  row%d:bit%-2d  -> 记录 %s（占 1 槽）"
+                         % (f["fbp"], RIR_FBP_DEFECTIVE_ROW,
+                            RIR_FBP_DEFECTIVE_BIT + f["fbp"], f["record"]))
+        need = max(0, len(fixes) - 2)
+        free = len(info["free"])
+        lines.append("   64→80 GiB 要救回 %d 块 = %d 槽，可用空槽 %d ⇒ %s"
+                     % (need, need, free,
+                        "本来就是 10 块，不需要 RIR" if not need else
+                        ("有路（还差『哪几块真是好的』这个判据）" if free >= need else
+                         "此路已死：80 GiB 在这张卡上没有熔丝手段")))
+    return lines
 
 def replay(rows: dict) -> tuple:
-    """rows: {row: value32} -> ({(chain, block): data}, {(chain, block): holder_row})."""
     blocks, holders = {}, {}
     for row in sorted(int(r) for r in rows):
         value = int(rows[row] if not isinstance(rows[row], str)
@@ -62,31 +133,17 @@ def replay(rows: dict) -> tuple:
         try:
             d = decode(value)
         except ValueError:
-            continue  # IFF/unparsed rows are not FF records
+            continue
         blocks[(d["chain"], d["block"])] = d["data"]
         holders[(d["chain"], d["block"])] = row
     return blocks, holders
 
-
-def crosscheck(snapshot_rows: dict, plan: dict, resumed=()) -> list:
-    """Cross-check a burn plan against an FF snapshot. Returns problem strings.
-
-    Pure stdlib, offline: encoding recompute, IFF, clear-only rule, old values vs
-    replay, target rows blank, plan uniqueness, override order, post-burn replay.
-    For option-word analysis use `ffcalc verify` on top (recommended, not required).
-
-    `resumed` lists the rows that **already hold this plan's own record** — an
-    interrupted run that stopped between two records. FF is append-only with
-    last-writer-wins, so those rows are already at the plan's end state, and the three
-    checks that describe the state *before* the burn ("target row not blank", "old must
-    equal the replay", "must override the holder") are false statements about them.
-    Without this, burning the first row on its own makes the pre-burn snapshot contradict
-    the plan, and the tool refuses to finish a burn it is exactly one record into —
-    measured on the bench 2026-11-21 (row 301 burned first, rows 302..311 to go).
-    """
+def crosscheck(snapshot_rows: dict, plan: dict, resumed=(), allow_set=False,
+               notes=None) -> list:
     rows = {int(k): int(v, 0) if isinstance(v, str) else int(v)
             for k, v in snapshot_rows.items()}
     resumed = {int(r) for r in resumed}
+    notes = notes if notes is not None else []
     problems = []
     burned, seen_cb = {}, {}
     for rec in plan["burn"]:
@@ -104,10 +161,14 @@ def crosscheck(snapshot_rows: dict, plan: dict, resumed=()) -> list:
         if encode(rec["chain"], rec["block"], new) != record:
             problems.append(f"{tag}: re-encode mismatch")
         if new & ~old:
-            problems.append(f"{tag}: clear-only violated (new & ~old = 0x%x)" % (new & ~old))
+            if allow_set:
+                if notes is not None:
+                    notes.append(f"{tag}: 置位记录 new & ~old = 0x%04x，操作员显式豁免"
+                                 % (new & ~old))
+            else:
+                problems.append(f"{tag}: clear-only violated (new & ~old = 0x%x)"
+                                % (new & ~old))
         if row in resumed:
-            # 声称"已落地"就必须真落地：读回不是本条记录的行不配走续烧通道（burn_plan 传进来
-            # 的就是现场读回，所以这里是在防"把别人的行当自己人"）。
             if rows.get(row, 0) != record:
                 problems.append(f"{tag}: listed as resumed but the snapshot reads "
                                 f"0x{rows.get(row, 0):08x}")
@@ -123,7 +184,7 @@ def crosscheck(snapshot_rows: dict, plan: dict, resumed=()) -> list:
     for rec in plan["burn"]:
         row = int(rec["row"])
         if row in resumed:
-            continue                      # old/holder checks describe the pre-burn state
+            continue
         cb = (rec["chain"], rec["block"])
         cur = blocks.get(cb)
         if cur != int(rec["old"], 16):
@@ -143,13 +204,10 @@ def crosscheck(snapshot_rows: dict, plan: dict, resumed=()) -> list:
                             f"= {'none' if got is None else hex(got)}, expected {rec['new']}")
     return problems
 
-
 class FuseError(RuntimeError):
     pass
 
-
 class FuseMacro:
-    """Fuse macro driver over an arbitrary BAR0 (rd32, wr32) pair."""
 
     def __init__(self, rd, wr, sleep=time.sleep, clock=time.monotonic):
         self.rd, self.wr, self.sleep, self.clock = rd, wr, sleep, clock
@@ -210,22 +268,46 @@ class FuseMacro:
         self.wr(FUSEADDR, orig)
         return value
 
-    # 快照的**可信区间**：0..FF_ROW_MAX。IFF 区（487..511）以前也照抓照存，但 2026-11-21 与另一条
-    # 独立采集路径（内核 ffprobe 的 CMD_READ pass）逐行对比时发现：FF 区 0/265 差异，而 IFF 区
-    # 20/25 行对不上，且我们这边读回的是满值域的高熵数据、两边行号怎么错位都对不齐。也就是说
-    # **我们这条路径读 IFF 读回来的是不可信的数据**，而不是"这张卡的 IFF 长这样"。
-    # 为什么要把它写死在默认值里而不是留个注释：`replay()` 本来就只看 FF 区，所以这份数据错了不
-    # 会当场出事 —— 它会被后来的人当成事实引用（我们差点拿它去论证"两张卡不是同一块 die"）。
-    # 读不到就干脆别写进快照，与 ffcalc 的"行读不全 ⇒ 拒绝出计划"是同一条纪律。
     def capture_rows(self, first: int = 0, last: int = FF_ROW_MAX) -> dict:
-        """逐行 CMD_READ。默认只覆盖到 FF 区末尾（见上面的可信区间注释）。"""
         rows = {}
         for row in range(first, last + 1):
             rows[row] = self.read_row(row)
         return rows
 
+    def rir_dump(self) -> dict:
+        before = self.status()
+        if (before["fusectrl"] & 0xFFFF0000) == 0xBADF0000:
+            raise FuseError("FUSECTRL=0x%08x：poison，别再读 BAR0" % before["fusectrl"])
+        if not self.is_idle(before["fusectrl"]):
+            raise FuseError("FUSECTRL=0x%08x 不在 IDLE，不动 FUSEDEBUG" % before["fusectrl"])
+        if before["fusedebug"] & DEBUGCTRL_RWL:
+            raise FuseError("FUSEDEBUG=0x%08x 已经有人开着 RWL，不接手" % before["fusedebug"])
+        if before["boot0"] in (0, 0xFFFFFFFF):
+            raise FuseError("PMC_BOOT_0=0x%08x：卡没醒/不在总线，读 RIR 没有意义" % before["boot0"])
+        out = {"fusedebug_before": before["fusedebug"], "dsov": before["dsov"],
+               "crc": before["crc"], "plm_debugctrl": self.rd(PLM_DEBUGCTRL),
+               "rows": {}, "error": None}
+        dbg0 = before["fusedebug"] & ~DEBUGCTRL_RWL
+        self.wr(FUSEDEBUG, dbg0 | DEBUGCTRL_RWL)
+        latch = self.rd(FUSEDEBUG)
+        if not latch & DEBUGCTRL_RWL:
+            self.wr(FUSEDEBUG, dbg0 & ~DEBUGCTRL_RWL)
+            out["error"] = ("RWL 没锁上（FUSEDEBUG 读回 0x%08x，PLM=0x%08x）："
+                            "RIR 读不到，先 unbind 驱动再来" % (latch, out["plm_debugctrl"]))
+            return out
+        try:
+            for row in range(RIR_ROWS):
+                out["rows"][row] = self.read_row(row)
+        finally:
+            self.wr(FUSEDEBUG, dbg0 & ~DEBUGCTRL_RWL)
+            after = self.rd(FUSEDEBUG)
+            out["fusedebug_after"] = after
+            if after & DEBUGCTRL_RWL:
+                out["error"] = ("FUSEDEBUG 没能清回 0（读回 0x%08x）：RWL 还开着，"
+                                "立刻冷启（断电 ≥30 s）" % after)
+        return out
+
     def sense(self) -> None:
-        """SENSE_CTRL: re-sense control fuses. DSOV must survive; EFP/SBFE go to 1."""
         if not self._wait_idle(READ_TIMEOUT_S):
             raise FuseError("not idle before SENSE_CTRL")
         self.wr(FUSECTRL, CMD_SENSE)
@@ -235,10 +317,9 @@ class FuseMacro:
             raise FuseError("DSOV is not 0 after SENSE_CTRL: not a usable window")
 
     def arm(self) -> None:
-        """Shadow SBFE=0 and open the write PLM, then assert the full armed state."""
         self.wr(SBFE_SHADOW, 0)
         self.wr(WDATA_WR_SECURE, 0)
-        self._wrote_wdata = False            # 从这一刻起，写口的非零值只可能是我们自己留的
+        self._wrote_wdata = False
         problems = self.armed_problems()
         if problems:
             raise FuseError("armed assertions failed: " + "; ".join(problems))
@@ -261,15 +342,10 @@ class FuseMacro:
         if st["wdata_wr_secure"] != 0:
             problems.append(f"WDATA_WR_SECURE={st['wdata_wr_secure']} != 0")
         if self.rd(FUSEWDATA) != 0 and not self._wrote_wdata:
-            # 只在**第一条记录之前**要求写口读回 0。它是写口，不是状态寄存器：我们给上一条
-            # 记录写进去的值就停在那儿（`arm()` 之后我们就是唯一写过它的人），把它当成
-            # "写口不干净"会让任何一次多于一条的烧写自己拒绝自己 —— 断点续烧（先试烧一行
-            # 再烧其余）走的正是这条路。
             problems.append("FUSEWDATA write port not readable-as-zero")
         return problems
 
     def burn(self, row: int, record: int, blank_check: bool = True) -> int:
-        """Program one record into a blank FF row; returns the verified readback."""
         problems = self.armed_problems()
         if problems:
             raise FuseError("armed assertions failed: " + "; ".join(problems))
@@ -280,7 +356,7 @@ class FuseMacro:
         if self.rd(FUSEADDR) != row:
             raise FuseError(f"FUSEADDR did not latch row {row}")
         self.wr(FUSEWDATA, record)
-        self._wrote_wdata = True        # 之后写口读回非零是我们自己留的，不算脏（见 armed_problems）
+        self._wrote_wdata = True
         self.wr(FUSECTRL, CMD_PROGRAM)
         if not self._wait_idle(PROGRAM_TIMEOUT_S):
             raise FuseError(f"PROGRAM at row {row} did not return to IDLE "
@@ -291,20 +367,8 @@ class FuseMacro:
             raise FuseError(f"row {row} readback 0x{got:08x} != 0x{record:08x}")
         return got
 
-
 def diff_snapshots(before: dict, after: dict, plan: dict = None,
                    first: int = FF_ROW_MIN, last: int = FF_ROW_MAX) -> dict:
-    """Compare two FF snapshots taken around a burn; report whether the delta is *exactly*
-    the plan.
-
-    "烧成功了" 与 "只烧了该烧的行" 是两件事：前者只看回读的那几行，后者要求**其余每一行都没动**。
-    这一条 2026-11-21 是手工做的（两次独立重读 512 行逐行对），所以它必须是个函数：靠人当场
-    数差异，数错一次就是一张已经烧进去 11 行的卡。
-
-    只比较 FF 区（`first..last`，默认 222..486）：regular 区被驱动/devinit 动过不算熔丝，
-    IFF 区（487..511）我们这条路径读不准（见 `capture_rows` 的注释），拿它做判据就是拿噪声
-    当证据。
-    """
     def norm(d):
         return {int(k): int(v, 0) if isinstance(v, str) else int(v) for k, v in d.items()}
 
@@ -319,26 +383,13 @@ def diff_snapshots(before: dict, after: dict, plan: dict = None,
     out["expected"] = sorted(r for r in changed if r in want and b.get(r) == want[r])
     out["unexpected"] = sorted(r for r in changed if r not in want)
     out["mismatch"] = sorted(r for r in changed if r in want and b.get(r) != want[r])
-    # 计划里"本来就该是这个值"的行（续烧）不算 missing：它们没变化正是因为已经落地。
     out["missing"] = sorted(r for r in want
                             if r not in changed and b.get(r, 0) != want[r]
                             and a.get(r, 0) != want[r])
     return out
 
-
-def burn_plan(macro, plan: dict, snapshot_rows: dict, rows=None, log=print) -> int:
-    """Run the whole burn procedure inside an open window. Returns a process exit code.
-
-    顺序就是 2026-11-21 手工走的那一遍，区别是每一步现在都会自己拒绝：
-
-      1. **先现场回读计划涉及的每一行**（顺带证明 BAR0 真的可读），把"已是本条记录"的行认成
-         续烧、把"是别的值"的行当成事故直接拒绝 —— 往一个非零非目标值的行里 PROGRAM 是唯一
-         一种救不回来的操作；
-      2. 离线 cross-check（含续烧行的豁免，见 `crosscheck()`）；
-      3. 窗口判据 → `CMD_SENSE`（`DSOV` 必须仍为 0）→ `arm` + 七项断言；
-      4. 逐条：写前再读一次、`CMD_PROGRAM`、等 IDLE、回读必须等于记录值；
-      5. 收尾打印 `CRC`/`FUSEDEBUG`/`DSOV`，让日志里留下"最后一发之后控制器没受伤"。
-    """
+def burn_plan(macro, plan: dict, snapshot_rows: dict, rows=None, log=print,
+              allow_set=False) -> int:
     wanted = None if not rows else {int(x) for x in rows}
     all_rows = {int(r["row"]): int(r["record"], 16) for r in plan["burn"]}
     if wanted:
@@ -360,7 +411,10 @@ def burn_plan(macro, plan: dict, snapshot_rows: dict, rows=None, log=print) -> i
                 "这块 die 的目标行被人动过，先查清再烧" % (row, val))
         return 1
 
-    problems = crosscheck(snapshot_rows, plan, resumed)
+    notes = []
+    problems = crosscheck(snapshot_rows, plan, resumed, allow_set=allow_set, notes=notes)
+    for n in notes:
+        log("NOTE: " + n)
     for p in problems:
         log("FAIL: " + p)
     if problems:
@@ -386,20 +440,22 @@ def burn_plan(macro, plan: dict, snapshot_rows: dict, rows=None, log=print) -> i
     log("done — cold-boot required for the new FF chain to take effect")
     return 0
 
+def _load_json(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
 def _load_rows(path: str) -> dict:
-    """Rows from a rows.txt ('<row> <value>' per line) or a JSON dump with ff_rows."""
     if path.endswith(".json"):
-        dump = json.load(open(path))
+        dump = _load_json(path)
         return {int(k): v for k, v in dump["ff_rows"].items()}
     rows = {}
-    for line in open(path):
-        line = line.split("#", 1)[0].strip()
-        if line:
-            a, b = line.split()
-            rows[int(a)] = int(b, 0)
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                a, b = line.split()
+                rows[int(a)] = int(b, 0)
     return rows
-
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ga100vfi.burn",
@@ -408,6 +464,10 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="print fuse-controller status (read-only)")
+    p_probe = sub.add_parser(
+        "probe", help="命中窗口【能不能烧】：SENSE_CTRL + 影子放行 + 七项断言；一行都不烧")
+    p_probe.add_argument("--no-sense", action="store_true",
+                         help="只读断言，不发 SENSE_CTRL（默认发：ENABLE_FUSE_PROGRAM 只有它能唤回）")
     p_cap = sub.add_parser("capture", help="capture 512 FF rows (CMD_READ, read-only)")
     p_cap.add_argument("-o", "--out", required=True, help="rows.txt or .json dump")
 
@@ -417,17 +477,17 @@ def main(argv=None) -> int:
     p_cc.add_argument("plan", help="burn plan json")
     p_cc.add_argument("--no-live", action="store_true",
                       help="skip re-reading target rows live")
+    p_cc.add_argument("--allow-set", action="store_true",
+                      help="豁免 clear-only（退回/undo 类计划必然是置位记录）；逐条打 NOTE")
 
     p_burn = sub.add_parser("burn", help="sense, arm, burn plan rows, verify")
     p_burn.add_argument("snapshot", help="rows.txt or dump json (cross-check source)")
     p_burn.add_argument("plan", help="burn plan json")
     p_burn.add_argument("--rows", help="comma-separated row subset (e.g. test row first)")
     p_burn.add_argument("--yes", action="store_true", help="skip interactive confirm")
+    p_burn.add_argument("--allow-set", action="store_true",
+                        help="同 crosscheck：豁免 clear-only，把置位记录逐条记进日志")
 
-    # 两个纯离线/纯配置空间的子命令。它们存在的理由都是"这件事以前是人肉做的"：
-    # `diffrows` 是烧完之后逐行对两次快照（今天手工做的最后一步）；`wake` 是
-    # "BAR0 读回全 0xff" 的第一处置 —— 冷启动后没有驱动 claim 这张卡时 Command=0x0000，
-    # 每个 BAR0 读都是 0xffffffff，与掉卡长得一模一样。
     p_diff = sub.add_parser("diffrows",
                             help="offline: two FF snapshots vs the plan (only planned rows?)")
     p_diff.add_argument("before", help="snapshot before the burn (rows.txt or dump json)")
@@ -436,29 +496,70 @@ def main(argv=None) -> int:
 
     sub.add_parser("wake", help="set Memory Space Enable so BAR0 stops reading all-ones")
 
+    p_rir = sub.add_parser("rir", help="read the 8-row RIR macro (RWL read gate, restored)")
+    p_rir.add_argument("-o", "--out", help="also dump the raw result as json")
+    p_rir.add_argument("--defective", help="fbp_defective 影子值（如 0x2d），用来出槽位判据")
+    p_rir.add_argument("--no-shadow", action="store_true",
+                       help="不读 BAR0 的 fbp_defective 影子（默认读，用来自动出判据）")
+
     args = ap.parse_args(argv)
+
+    if args.cmd == "rir":
+        macro, bar = FuseMacro.for_bdf(args.bdf)
+        dump, defective, ctrl = {}, None, None
+        try:
+            dump = macro.rir_dump()
+            ctrl = macro.rd(FUSECTRL)
+            if not args.no_shadow and args.defective is None \
+                    and (ctrl & 0xFFFF0000) != 0xBADF0000:
+                defective = macro.rd(FBP_DEFECTIVE_SHADOW) & 0xFFF
+        except FuseError as exc:
+            print("[!!] %s" % exc)
+            return 3
+        finally:
+            bar.close()
+        if args.defective is not None:
+            defective = int(args.defective, 0)
+        for line in rir_report(dump, defective):
+            print(line)
+        print("   收尾 FUSECTRL=%s（%s）" % (
+            "?" if ctrl is None else "0x%08x" % ctrl,
+            "IDLE" if ctrl is not None and FuseMacro.is_idle(ctrl) else "非 IDLE：见 §5 红线 1"))
+        if args.out:
+            dump["fusectrl_end"] = ctrl
+            with open(args.out, "w", encoding="utf-8") as f:
+                json.dump(dump, f, indent=1, sort_keys=True)
+            print("raw ->", args.out)
+        return 1 if dump.get("error") else 0
 
     if args.cmd == "capture":
         macro, bar = FuseMacro.for_bdf(args.bdf)
         try:
-            rows = macro.capture_rows()
+            first = macro.capture_rows()
+            second = macro.capture_rows()
         finally:
             bar.close()
-        if args.out.endswith(".json"):
-            json.dump({"ff_rows": {str(k): v for k, v in rows.items()},
-                       "bdf": args.bdf, "source": "ga100vfi.burn"},
-                      open(args.out, "w"), indent=1)
-        else:
-            with open(args.out, "w") as f:
-                for row in sorted(rows):
-                    f.write("%d 0x%08x\n" % (row, rows[row]))
-        print(f"captured {len(rows)} rows -> {args.out}")
+        diff = sorted(r for r in set(first) | set(second) if first.get(r) != second.get(r))
+        if diff:
+            print("两遍读取不一致，快照不可信（这张表是烧写的依据）：%s"
+                  % ", ".join("%d:0x%08x/0x%08x" % (r, first.get(r, 0), second.get(r, 0))
+                              for r in diff[:8]))
+            return 1
+        with open(args.out, "w", encoding="utf-8") as f:
+            if args.out.endswith(".json"):
+                json.dump({"ff_rows": {str(k): v for k, v in first.items()},
+                           "bdf": args.bdf, "source": "ga100vfi.burn"}, f, indent=1)
+            else:
+                for row in sorted(first):
+                    f.write("%d 0x%08x\n" % (row, first[row]))
+        print(f"captured {len(first)} rows（两遍逐字节一致）-> {args.out}")
         return 0
 
     if args.cmd == "crosscheck":
         rows = _load_rows(args.snapshot)
-        plan = json.load(open(args.plan))
-        problems = crosscheck(rows, plan)
+        plan = _load_json(args.plan)
+        notes = []
+        problems = crosscheck(rows, plan, allow_set=args.allow_set, notes=notes)
         if not args.no_live:
             macro, bar = FuseMacro.for_bdf(args.bdf)
             try:
@@ -471,8 +572,11 @@ def main(argv=None) -> int:
                 bar.close()
         for p in problems:
             print("FAIL:", p)
-        print("OK: plan cross-checks (%d records, %d problems)"
-              % (len(plan["burn"]), len(problems)))
+        for n in notes:
+            print("NOTE:", n)
+        print("%s: plan cross-checks (%d records, %d problems%s)"
+              % ("OK" if not problems else "REFUSED", len(plan["burn"]), len(problems),
+                 "，%d 条置位豁免" % len(notes) if notes else ""))
         return 1 if problems else 0
 
     if args.cmd == "status":
@@ -486,12 +590,44 @@ def main(argv=None) -> int:
             bar.close()
         return 0
 
+    if args.cmd == "probe":
+        macro, bar = FuseMacro.for_bdf(args.bdf)
+        try:
+            st0 = macro.status()
+            print("起点：DSOV=%s CRC=0x%08x EFP=%s FUSECTRL=0x%08x"
+                  % (st0["dsov"], st0["crc"], st0["efp"], st0["fusectrl"]))
+            if st0["dsov"] != 0:
+                print("结论：不可烧 —— DSOV != 0，窗口本身就没开（这不是取证失败）")
+                return 3
+            if not args.no_sense:
+                try:
+                    macro.sense()
+                except FuseError as exc:
+                    print("结论：不可烧 —— SENSE_CTRL 之后 %s" % exc)
+                    return 2
+                st1 = macro.status()
+                print("SENSE_CTRL 之后：DSOV=%s CRC=0x%08x EFP=%s（EFP %s -> %s）"
+                      % (st1["dsov"], st1["crc"], st1["efp"], st0["efp"], st1["efp"]))
+            macro.wr(SBFE_SHADOW, 0)
+            macro.wr(WDATA_WR_SECURE, 0)
+            problems = macro.armed_problems()
+            for p in problems:
+                print("FAIL:", p)
+            print("结论：%s（%d 项断言不过；burn 走的是同一套，所以这里过了就是真能烧）"
+                  % ("可烧" if not problems else "不可烧", len(problems)))
+            return 1 if problems else 0
+        except FuseError as exc:
+            print("[!!] %s" % exc)
+            return 2
+        finally:
+            bar.close()
+
     if args.cmd == "wake":
         from .bar0 import ensure_memory_enable
         r = ensure_memory_enable(args.bdf)
         if r is None:
             print(f"{args.bdf}: 配置空间读不到（全 0xff 或节点不存在）—— 这是掉卡/没电，"
-                  "不是 memory enable 没开；先按 bench/README「卡不见了」那节分形状")
+                  "不是 memory enable 没开；先按 README「卡不见了」那节分形状")
             return 3
         print(f"{args.bdf}: Command {r['before']:#06x} -> {r['after']:#06x}"
               + ("（原本已开）" if not r["changed"] else "（本次打开 memory decode）")
@@ -500,7 +636,7 @@ def main(argv=None) -> int:
 
     if args.cmd == "diffrows":
         before, after = _load_rows(args.before), _load_rows(args.after)
-        plan = json.load(open(args.plan)) if args.plan else None
+        plan = _load_json(args.plan) if args.plan else None
         d = diff_snapshots(before, after, plan)
         print("变化 %d 行：%s" % (len(d["changed"]), d["changed"] or "无"))
         if plan:
@@ -516,7 +652,7 @@ def main(argv=None) -> int:
 
     if args.cmd == "burn":
         rows = _load_rows(args.snapshot)
-        plan = json.load(open(args.plan))
+        plan = _load_json(args.plan)
         if not args.yes:
             n = len(plan["burn"]) if not args.rows else len(
                 [r for r in plan["burn"] if int(r["row"]) in
@@ -525,7 +661,8 @@ def main(argv=None) -> int:
         macro, bar = FuseMacro.for_bdf(args.bdf)
         try:
             return burn_plan(macro, plan, rows,
-                             rows=args.rows.split(",") if args.rows else None)
+                             rows=args.rows.split(",") if args.rows else None,
+                             allow_set=args.allow_set)
         except FuseError as e:
             print("STOP:", e)
             return 2
@@ -533,7 +670,6 @@ def main(argv=None) -> int:
             bar.close()
 
     return 2
-
 
 if __name__ == "__main__":
     sys.exit(main())

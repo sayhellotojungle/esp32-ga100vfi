@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
-"""Regenerate the embedded page from main/webui.html on any platform."""
+"""Regenerate main/webui.h from main/webui.html."""
 import argparse
 import json
 from pathlib import Path
-
 
 def main(argv=None):
     root = Path(__file__).resolve().parents[1]
@@ -22,7 +20,6 @@ def main(argv=None):
     lines.append(';')
     args.output.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     print(f'{args.output.name}: {len(source.encode("utf-8"))} HTML bytes')
-
 
 if __name__ == '__main__':
     main()

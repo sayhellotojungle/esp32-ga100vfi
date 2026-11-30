@@ -102,8 +102,7 @@ static bool save_creds(const char *ssid, const char *pass)
 static void sta_config(wifi_config_t *wc, const char *ssid, const char *pass)
 {
     memset(wc, 0, sizeof *wc);
-    // ESP-IDF accepts full-width 32-byte SSIDs / 64-byte hexadecimal PSKs.
-    // strlcpy would silently drop the last byte of either valid maximum.
+
     memcpy(wc->sta.ssid, ssid, strlen(ssid));
     memcpy(wc->sta.password, pass, strlen(pass));
     wc->sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
@@ -121,7 +120,6 @@ static bool creds_valid(const char *ssid, const char *pass)
     return true;
 }
 
-// Caller owns the board's maintenance lock (HTTP) or command lock (UART).
 static bool set_creds(const char *ssid, const char *pass)
 {
     if (!s_wifi_ready || !creds_valid(ssid, pass)) return false;
@@ -227,15 +225,12 @@ void net_wifi_cmd(const char *args)
     if (strlen(args) >= 128) { console_printf("ERR wifi arguments too long\n"); return; }
     char buf[128];
     strcpy(buf, args);
-    // Legacy UART syntax remains '@W ssid password'; the web API passes
-    // separate decoded fields and supports spaces/non-ASCII in the SSID.
+
     char *pass = strchr(buf, ' ');
     if (pass) *pass++ = 0;
     else pass = (char *)"";
     if (!set_creds(buf, pass)) console_printf("ERR wifi settings invalid or save failed\n");
 }
-
-// ------------------------------------------------------------- HTTP ------
 
 static esp_err_t reply(httpd_req_t *r, const char *status, const char *message)
 {
@@ -249,7 +244,7 @@ static esp_err_t close_error(httpd_req_t *r, const char *status, const char *mes
 {
     httpd_resp_set_hdr(r, "Connection", "close");
     reply(r, status, message);
-    return ESP_FAIL;  // Never reuse a connection with an unread request body.
+    return ESP_FAIL;
 }
 
 static bool read_query(httpd_req_t *r, char *qs, size_t n)
@@ -267,8 +262,6 @@ static int hex_digit(char c)
     return -1;
 }
 
-// 1=present, 0=absent, -1=malformed/too long. Decode before testing the
-// destination size: encoded UTF-8 or '%' must not consume the SSID budget.
 static int qget(const char *qs, const char *key, char *out, size_t size)
 {
     char encoded[QUERY_MAX];
@@ -345,12 +338,6 @@ static esp_err_t uri_root(httpd_req_t *r)
     return httpd_resp_send(r, WEBUI_HTML, sizeof WEBUI_HTML - 1);
 }
 
-/* The page's start request (see peer.h). The board stores it for the judge host and
- * deliberately does not parse the campaign parameters inside: the agent owns those, and
- * a board that half-parsed them would be a second place to get one wrong. What it does
- * check is that the request can be handed over intact, that it can still be honoured
- * (a run already going means there is nothing to start), and how long it stays valid.
- */
 static esp_err_t uri_req(httpd_req_t *r)
 {
     char qs[QUERY_MAX], v[24], error[96];
@@ -374,11 +361,9 @@ static esp_err_t uri_req(httpd_req_t *r)
 }
 
 static char s_status_buf[3072];
-static esp_err_t uri_status(httpd_req_t *r)
+
+int ga_status_json(char *out, int capacity)
 {
-    /* 1152, not 768: board_status_json's `last` memo grew the two post-shot status registers
-     * in 0.5.5 and the whole object degrades to "{}" if the snprintf is truncated. The 3 KB
-     * response buffer below still holds net+board+campaign+peer with room. */
     char board[1152], camp[768], peer[512], ip[16];
     board_status_json(board, sizeof board);
     campaign_status_json(camp, sizeof camp);
@@ -386,11 +371,16 @@ static esp_err_t uri_status(httpd_req_t *r)
     bool up = net_snapshot(ip);
     wifi_ap_record_t ap;
     int rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
-    int n = snprintf(s_status_buf, sizeof s_status_buf,
+    return snprintf(out, capacity,
              "{\"net\":{\"sta\":%s,\"ip\":\"%s\",\"rssi\":%d,\"ap\":\"%s\","
              "\"build\":\"" GA_BUILD "\"},"
              "\"board\":%s,\"campaign\":%s,\"peer\":%s}",
              up ? "true" : "false", ip, rssi, GA_AP_SSID, board, camp, peer);
+}
+
+static esp_err_t uri_status(httpd_req_t *r)
+{
+    int n = ga_status_json(s_status_buf, sizeof s_status_buf);
     if (n < 0 || n >= (int)sizeof s_status_buf)
         return reply(r, "500 Internal Server Error", "status exceeds response buffer");
     httpd_resp_set_type(r, "application/json");
@@ -446,12 +436,7 @@ static esp_err_t uri_campaign(httpd_req_t *r)
         return reply(r, "200 OK", "stopping");
     }
     if (strcmp(v, "start")) return reply(r, "400 Bad Request", "unknown campaign operation");
-    // 0.4.1 deleted the on-board SMBPBI oracle, so there is no verdict mode to
-    // choose. `mode=1` is still accepted (callers and pages built before 0.4.1
-    // send it); `mode=0` is refused instead of being silently ignored, because a
-    // caller that asked for the board to judge itself must learn that nobody
-    // will answer it and every shot will time out. Checked before the busy test:
-    // the answer must depend on the request, not on what the board is doing.
+
     if (qget(qs, "mode", v, sizeof v) == 1 && strcmp(v, "1"))
         return reply(r, "400 Bad Request",
                      "mode removed: the board has no on-board oracle, "
@@ -465,6 +450,7 @@ static esp_err_t uri_campaign(httpd_req_t *r)
         !qint(qs, "step", &cfg.step) || !qint(qs, "pw", &cfg.pw) ||
         !qint(qs, "gap", &cfg.gap) || !qint(qs, "pulses", &cfg.pulses) ||
         !qint(qs, "swin", &cfg.swin) || !qint(qs, "revert", &cfg.revert) ||
+        !qint(qs, "keep", &cfg.keep) ||
         !qint(qs, "wait", &cfg.restore_wait_ms))
         return reply(r, "400 Bad Request", "invalid numeric campaign parameter");
     int found = qget(qs, "delays", v, sizeof v);
@@ -473,8 +459,7 @@ static esp_err_t uri_campaign(httpd_req_t *r)
     char validation[160];
     if (!campaign_cfg_validate(&cfg, validation, sizeof validation))
         return reply(r, "400 Bad Request", validation);
-    // Reserve the same owner as OTA and serial commands across the state
-    // transition, rather than relying on a check made before parsing.
+
     if (!board_begin_maintenance()) return reply(r, "409 Conflict", "board busy");
     bool started = campaign_start(&cfg);
     board_end_maintenance();
@@ -561,7 +546,7 @@ static esp_err_t uri_ota(httpd_req_t *r)
     console_printf("ota: staged %s, rebooting...\n", part->label);
     reply(r, "200 OK", "flashed, rebooting");
     vTaskDelay(pdMS_TO_TICKS(500));
-    esp_restart();  // Keep the exclusive reservation until restart.
+    esp_restart();
     return ESP_OK;
 }
 
@@ -573,11 +558,7 @@ static void net_start_server(void)
     c.stack_size = 8192;
     c.core_id = 0;
     c.lru_purge_enable = true;
-    // The default handler table is 8 entries, and 0.5.0 added a ninth route: the
-    // registration failed, ESP_ERROR_CHECK aborted, and the board reboot-looped with the
-    // HTTP server never up -- the one failure mode a bench that hangs off a card must not
-    // have, because the only symptom at the rack is "the box stopped answering". 16 gives
-    // room for routes without counting them again at every release.
+
     c.max_uri_handlers = 16;
     if (httpd_start(&s_httpd, &c) != ESP_OK) {
         console_printf("ERR http start failed\n");
@@ -594,9 +575,7 @@ static void net_start_server(void)
         { .uri = "/api/wifi",     .method = HTTP_GET,  .handler = uri_wifi },
         { .uri = "/api/ota",      .method = HTTP_POST, .handler = uri_ota },
     };
-    // A route that cannot register is named and survivable, not fatal: the page will show
-    // that one endpoint as an error, and the console says which one at boot. What must not
-    // happen is the whole board going quiet because of one missing table slot.
+
     for (size_t i = 0; i < sizeof uris / sizeof uris[0]; i++)
         if (httpd_register_uri_handler(s_httpd, &uris[i]) != ESP_OK)
             console_printf("ERR http route %s not registered (handler table full?)\n",

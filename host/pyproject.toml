@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ga100vfi"
-version = "0.5.9"
-description = "ESP32-S3 I2C voltage fault injection host client for GA100 (pico-protocol compatible)"
+version = "0.5.11"
+description = "ESP32-S3 PMBus voltage glitcher for GA100 CMP 170HX: search coordinates, open the fuse window"
 requires-python = ">=3.10"
-dependencies = ["pyserial>=3.5"]
 
 [project.scripts]
 ga100vfi = "ga100vfi.cli:main"
+
+[project.optional-dependencies]
+serial = ["pyserial>=3.5"]
 
 [tool.setuptools.packages.find]
 where = ["."]
