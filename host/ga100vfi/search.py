@@ -1,6 +1,7 @@
 """坐标搜索：状态只有历史（发出去的坐标 + 读回来的结局）。
 
-断电、换进程、Ctrl-C 之后重跑同一条命令就是接着搜：规划器由历史重放，不序列化内部对象。
+断电、换进程、Ctrl-C 之后重跑同一条命令即继续搜索：规划器由历史重放，不序列化内部对象。
+默认规划器是整带均匀散布（policy.LIMITS["strategy"]）：判决词写进历史，但不收窄带。
 命中即冻结 —— 窗口是唯一资产，不许"再补一发确认"。
 """
 from __future__ import annotations
@@ -11,7 +12,7 @@ import random
 import sys
 
 from . import policy
-from .adaptive import Planner, Shot, compass, code_to_mv, mv_to_code
+from .adaptive import Shot, compass, code_to_mv, mv_to_code, make_planner
 
 HIT = ("goldilocks", "hit")
 
@@ -48,11 +49,7 @@ class Search:
         self.b = b or policy.bounds()
         self.hist = [h for h in load(state) if h.get("outcome")]
         self.spent = 0
-        self.pl = Planner(self.b["min_v"], self.b["max_v"], self.b["min_delay"],
-                          self.b["max_delay"], min_pw=self.b["min_pw"],
-                          max_pw=self.b["max_pw"],
-                          seed_delay=self.b["seed_delay"], seed_pw=self.b["pw"],
-                          rng=random.Random(seed))
+        self.pl = make_planner(self.b, random.Random(seed))
         for h in self.hist:
             self.pl.record(Shot(h["vd"], h["delay"], h["pw"]), h["outcome"])
 
@@ -104,7 +101,8 @@ class Search:
         tally: dict = {}
         for h in self.hist:
             tally[h["outcome"]] = tally.get(h["outcome"], 0) + 1
-        out = [f"搜索状态 {self.state}：{len(self.hist)} 发有判决 "
+        out = [f"搜索状态 {self.state}（策略 {self.b.get('strategy', 'scatter')}）："
+               f"{len(self.hist)} 发有判决 "
                + " ".join(f"{k}={v}" for k, v in sorted(tally.items()))]
         w = self.frozen()
         if w:
@@ -118,10 +116,7 @@ class Search:
         return "\n".join(out)
 
     def dry(self, n: int = 20, assume: str = "under") -> str:
-        pl = Planner(self.b["min_v"], self.b["max_v"], self.b["min_delay"],
-                     self.b["max_delay"], min_pw=self.b["min_pw"],
-                     max_pw=self.b["max_pw"],
-                     seed_delay=self.b["seed_delay"], seed_pw=self.b["pw"])
+        pl = make_planner(self.b)
         for h in self.hist:
             pl.record(Shot(h["vd"], h["delay"], h["pw"]), h["outcome"])
         lines = []

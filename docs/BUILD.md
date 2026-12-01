@@ -1,7 +1,7 @@
 # 构建
 
 `main/` 是固件唯一维护源，`arduino/ga100vfi/` 里的 `.c/.h` 是同步副本（git 忽略）。
-`main/webui.h` 是 `main/webui.html` 的生成物。改了源文件就重新生成，别改副本。
+`main/webui.h` 是 `main/webui.html` 的生成物。修改源文件后重新生成，不要直接改副本。
 
 | 用途 | 要求 |
 |---|---|
@@ -12,8 +12,8 @@
 ## 1. 版本闸门
 
 `main/board.h` 的 `GA_FW_VERSION`、`host/pyproject.toml` 的 `version`、
-`host/ga100vfi/policy.py` 的 `FW` 三处必须相等。开火前的闸门拿板子自报的
-`net.build` 首词与 `policy.FW` 比对，不一致直接停手；`tools/deploy.py` 在部署时就断言这件事。
+`host/ga100vfi/policy.py` 的 `FW` 三处必须相等。开火前的闸门用板子自报的
+`net.build` 首词与 `policy.FW` 比对，不一致直接退出；`tools/deploy.py` 在部署时断言这件事。
 发版只改这三处。
 
 ## 2. 生成物
@@ -51,10 +51,10 @@ arduino-cli upload -p <串口> --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=o
 IDE 里等价选项：Board = ESP32S3 Dev Module、Flash Size = 16 MB、PSRAM = OPI PSRAM
 （N16R8 模组）、Partition Scheme = Custom、USB CDC On Boot = Disabled（控制台走 UART0）。
 
-`PartitionScheme=custom` 必须显式写。core 3.3.x 在 sketch 目录里放了 `partitions.csv` 时会顺带用它，
-但报的占用上限仍是 `boards.txt` 里的静态值；一旦那次构建看不到这个文件，就会静默退回 1.2 MB
-的默认表，两个 OTA 槽直接消失。真实上限是 `partitions.csv` 里的 3 MiB 槽位（当前 app 903 KB
-≈ 28.7%），CLI 打的百分比不要拿来判断余量。
+`PartitionScheme=custom` 必须显式写。core 3.3.x 在 sketch 目录里放了 `partitions.csv` 时会使用它，
+但报告的占用上限仍是 `boards.txt` 里的静态值；该次构建看不到这个文件时会静默退回 1.2 MB
+的默认表，两个 OTA 槽消失。真实上限是 `partitions.csv` 里的 3 MiB 槽位（当前 app 903 KB
+≈ 28.7%），CLI 打印的百分比不能用来判断余量。
 
 ## 5. OTA 升级
 
@@ -65,27 +65,35 @@ IDE 里等价选项：Board = ESP32S3 Dev Module、Flash Size = 16 MB、PSRAM = 
 python3 -m ga100vfi flash --board http://<设备IP> --img build-idf/esp32_ga100vfi.bin
 ```
 
-这条命令上传之后回读 `net.build` 并打印，版本号对不上就别接着打。
-自动流程在跑时 OTA 会被拒绝（返回冲突），先让它收工。
+这条命令上传之后回读 `net.build` 并打印；版本号不一致时不要继续开火。
+自动流程运行期间 OTA 会被拒绝（返回冲突），先等它结束或执行 `ga100vfi stop`。
 
 ## 6. 主机包与离线测试
 
 ```sh
-sudo pip install -e host            # 或 PYTHONPATH=host python3 -m ga100vfi …
-sudo pip install -e "host[serial]"  # 要 --port 走串口时才需要（pyserial）
-python3 -m ga100vfi --help
-python3 -m unittest discover -s host/tests     # 不碰硬件：判决、搜索、流程、熔丝计划
+sh host/install.sh                        # 判决机上的安装：版本闸门 + pyserial + /usr/local/bin/ga100vfi
+python3 -m ga100vfi --help                # 包装脚本没在 PATH 上就直接 python3 -m …
+python3 -m unittest discover -s host/tests     # 不碰硬件：判决、搜索、流程、熔丝计划、scan
 ```
 
-测试用的替身是假熔丝控制器、假板子（HTTP 与串口各一套），覆盖的是判据与闸门：毒态是否
-立刻停手、五检少一项还算不算窗口、命中之后是否彻底收手、计划过不过 crosscheck、串口
-那头发出去的命令行是不是固件 `protocol.c` 认的那一份。
+`install.sh` 不 pip install 而是写包装脚本（`PYTHONPATH` 指向它自己所在的 `host/`）：读
+BAR0 要 root，而 `sudo` 看不见 `--user` 装的那份 site-packages。参数：`--no-serial` 跳过
+pyserial、`--user` 装到 `~/.local/bin`、`--no-wrapper` 只装依赖。
 
-把 `host/` 装到判决机：
+测试用的替身是假熔丝控制器、假板子（HTTP 与串口各一套）、假 sysfs 目录树，覆盖的是判据与
+闸门：毒态是否立刻停止读 BAR0、五检少一项是否仍算窗口、命中之后是否完全停止开火、停火是否
+先于交判决、读不回设备时的自愈与退出、计划能否通过 crosscheck、串口通道发出的命令行是否为
+固件 `protocol.c` 所识别、`scan` 能否从串口与 sysfs 中得到地址与 BDF。
+
+把 `host/` 装到判决机（两条路等价，装的东西一样）：
 
 ```bat
 set BENCH_HOST=<判决机IP> && set BENCH_USER=<登录名> && set BENCH_PW=<口令>
-python tools/deploy.py
+python tools/deploy.py                    # 拷 host/ 过去，然后在判决机上 sh host/install.sh
+```
+
+```sh
+sudo pip install -e ~/ga100vfi/host       # 也可以用 pip：不经 sudo -E 时须自行设置 PYTHONPATH
 ```
 
 ## 7. 工具
@@ -93,6 +101,7 @@ python tools/deploy.py
 | 工具 | 作用 |
 |---|---|
 | `tools/deploy.py` | 断言版本一致 → `py_compile` 全部主机代码 → 打包 `host/` 装到判决机 → 装完再自检一次 |
+| `host/install.sh` | 判决机上：Python 版本闸门、pyserial、PATH 上的 `ga100vfi`、自检 |
 | `tools/gen_webui.py` | `main/webui.html` → `main/webui.h`（`WEBUI_HTML[]`） |
 | `tools/sync_arduino.py` | `main/*.c\|h` + `partitions.csv` → sketch 目录 |
 | `tools/attach_identity.py` | 给 ffcalc 的 dump 补上无驱动主机读不到的身份字段（uuid/fingerprint） |

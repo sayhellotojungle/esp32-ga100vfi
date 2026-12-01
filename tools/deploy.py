@@ -43,7 +43,8 @@ def bundle() -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for p in sorted((REPO / "host").rglob("*")):
-            if not p.is_file() or "__pycache__" in p.parts or p.suffix not in (".py", ".toml", ".json"):
+            if not p.is_file() or "__pycache__" in p.parts \
+                    or p.suffix not in (".py", ".toml", ".json", ".sh"):
                 continue
             rel = p.relative_to(REPO).as_posix()
             src = p.read_text(encoding="utf-8")
@@ -52,6 +53,8 @@ def bundle() -> bytes:
             payload = io.BytesIO(src.replace("\r\n", "\n").encode("utf-8"))
             info = tarfile.TarInfo(rel)
             info.size = len(payload.getvalue())
+            # install.sh 是要被 `sh` 或被放进 PATH 的东西：别以 0600 落过去
+            info.mode = 0o755 if p.suffix == ".sh" else 0o644
             tar.addfile(info, payload)
     print(f"[ok] 打包 host/（{len(buf.getvalue()) // 1024} KiB，全部 py_compile 通过）")
     return buf.getvalue()
@@ -87,15 +90,18 @@ def main() -> int:
 
     code, text = run(f"cd {prefix} && rm -rf host && tar xzf host.tgz && rm host.tgz "
                      f"&& cd host && PYTHONPATH=. python3 -c \""
-                     f"from ga100vfi import flow, policy, search, burn, classify;"
+                     f"from ga100vfi import flow, policy, search, burn, classify, discover;"
                      f"assert policy.FW == '{fw}', policy.FW;"
                      f"print('[ok] 判决链 import 成功，policy.FW=' + policy.FW)\"")
     print(text or "(无输出)")
     if code:
         print("[!!] 部署后自检失败：装了但没有防护的包比部署失败更危险", file=sys.stderr)
         return 1
-    print(f"\n装到 {prefix}/host。开跑：\n"
-          f"  cd {prefix}/host && python3 -m ga100vfi search --board http://<设备IP> --bdf <BDF>")
+    print(f"\n装到 {prefix}/host。接下来两条（读 BAR0 要 root）：\n"
+          f"  sh {prefix}/host/install.sh\n"
+          f"  sudo -E ga100vfi scan && sudo -E ga100vfi search")
+    print("  （install.sh 在 PATH 上放 ga100vfi 并装 pyserial；scan 把板子的 ip 与卡的 BDF"
+          "写进 ~/ga100vfi/config.json，之后不用再带地址）")
     cli.close()
     return 0
 

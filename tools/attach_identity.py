@@ -43,7 +43,7 @@ def build_entries(dump, mmap):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("dump", help="ffcalc.capture + mergeff 产出的快照 json（就地更新）")
-    ap.add_argument("--bdf", default=None, help="顺手把 BDF 写进快照，便于事后追溯")
+    ap.add_argument("--bdf", default=None, help="同时把 BDF 写进快照，便于事后追溯")
     ap.add_argument("--ffcalc", default=None, help="ffcalc 仓库根目录（含 ffcalc/ 包）")
     ap.add_argument("--source", default="ffcalc.capture(sysfs resource0)",
                     help="采集通道，写进 source 字段")
@@ -75,7 +75,7 @@ def main():
     old = dump.get("fingerprint")
     if old and old != fp:
         raise SystemExit(f"快照已带 fingerprint={old}，与重算 {fp} 不符：这不是同一块 die，"
-                         "或者中途有人烧过（SBFE 0→1 会改指纹）。停手核对，别继续")
+                         "或者中途有人烧过（SBFE 0→1 会改指纹）。停止并核对后再继续")
     dump["fingerprint"] = fp
     dump["source"] = args.source
     if args.bdf:

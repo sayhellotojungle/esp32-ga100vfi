@@ -1,4 +1,8 @@
-"""自适应坐标规划器：把判决词当成唯一反馈，选下一个 (vd, delay, pw)。"""
+"""坐标规划器：给下一个 (vd, delay, pw)。两种策略，`make_planner()` 按带里的 strategy 选。
+
+`Scatter`（默认）：整个带均匀散布，判决词只累计统计、不收窄范围。
+`Planner`：带内收窄（种子相 → 粗扫 → 夹逼 → 簇），把判决词当唯一反馈；发数换信息。
+"""
 from __future__ import annotations
 
 import math
@@ -679,6 +683,74 @@ class Planner:
 
         if outcome in ("crc_fail", "warm"):
             self._spawn_neighbors(arm, outcome, shot.v_dip_mv)
+
+class Scatter:
+    """整带均匀散布：判决词只记入台账，不用来收窄搜索范围。
+
+    命中是每发独立的小概率事件：一个坐标打了 20 发全是 `under`，也不构成"这一带不行"的
+    证据，所以带内收窄（边界探索、夹逼）会把发数花在一条不承载信息的轴上。这里每一发
+    独立地抽 (PMBus 码, 相位)，脉宽在脉宽带里轮转（带收成一条线时就是定值），唯一要避免
+    的是连着两发打同一格。带是全部的先验，`record()` 只累计统计。
+    """
+
+    def __init__(self, min_mv: int, max_mv: int,
+                 min_delay: int = 60, max_delay: int = 480,
+                 min_pw: int = 150, max_pw: int = 260,
+                 seed_delay: int = 117, seed_pw: int = 198,
+                 delay_step: int = 10, pw_step: int = 11,
+                 rng: random.Random | None = None, **_ignored):
+        self.codes = list(range(math.ceil(min_mv / LSB_MV),
+                                math.floor(max_mv / LSB_MV) + 1))
+        if not self.codes:
+            raise ValueError(f"no PMBus code between {min_mv} and {max_mv} mV")
+        step = max(1, delay_step)
+        self.delays = list(range(min_delay, max_delay + 1, step))
+        if self.delays[-1] < max_delay:
+            self.delays.append(max_delay)
+        pstep = max(1, pw_step)
+        self.pws = list(range(min_pw, max_pw + 1, pstep))
+        if self.pws[-1] < max_pw:
+            self.pws.append(max_pw)
+        self.rng = rng or random.Random()
+        self.t = 0
+        self.tally: dict[str, int] = {}
+        self.last: Shot | None = None
+        self.last_decision: dict | None = None
+
+    def next_shot(self) -> Shot:
+        s = Shot(0, 0, 0)
+        for _ in range(12):            # 同一格连打两发不增加信息
+            s = Shot(code_to_mv(self.rng.choice(self.codes)),
+                     self.rng.choice(self.delays), self.rng.choice(self.pws))
+            if s != self.last:
+                break
+        self.last = s
+        self.last_decision = {"n": self.t + 1, "phase": "scatter",
+                              "arm": [s.delay_us, s.pw_us], "v_hint": None}
+        return s
+
+    def next_v(self) -> int:
+        return self.next_shot().v_dip_mv
+
+    def record(self, shot: Shot | int, outcome: str) -> None:
+        self.t += 1
+        self.tally[outcome] = self.tally.get(outcome, 0) + 1
+
+    def stats(self) -> dict:
+        return {"shots": self.t, "strategy": "scatter", "tally": dict(self.tally),
+                "band": [len(self.codes), len(self.delays), len(self.pws)],
+                "decision": self.last_decision}
+
+
+def make_planner(b: dict, rng: random.Random | None = None):
+    """按带里的 strategy 造规划器：默认均匀散布，带内收窄要显式指定。"""
+    kwargs = dict(min_delay=b["min_delay"], max_delay=b["max_delay"],
+                  min_pw=b["min_pw"], max_pw=b["max_pw"],
+                  seed_delay=b["seed_delay"], seed_pw=b["pw"], rng=rng)
+    if b.get("strategy", "scatter") == "adaptive":
+        return Planner(b["min_v"], b["max_v"], **kwargs)
+    return Scatter(b["min_v"], b["max_v"], delay_step=b.get("step_delay", 10), **kwargs)
+
 
 def _crc_half_valid(crc_low: int) -> bool:
     return ((crc_low ^ 0x55).bit_count() == 1

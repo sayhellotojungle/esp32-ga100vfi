@@ -1,7 +1,7 @@
 """毛刺板的串口通道：与 HTTP 通道同一套动作，覆盖必须碰到板子的命令。
 
 一条串口只能有一个读者：这条通道被判决循环占着的时候别再开串口终端，也别同时跑
-两个判决进程。板子说的话只有没被当成回话的那部分会交给 echo。
+两个判决进程。板子输出中不属于回话的部分交给 echo。
 """
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ class UartBoard(Link):
         return self._ask("@C status", lambda t: self._json_line("campaign", t))
 
     def cmd(self, line: str) -> str:
-        """控制命令（j/J/w）：不等固定回话，把板子接着说的话读干净即可。"""
+        """控制命令（j/J/w）：不等固定回话，读完板子随后输出的内容即可。"""
         self._send(line)
         seen = []
         deadline = time.monotonic() + self.cmd_s

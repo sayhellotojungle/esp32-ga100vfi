@@ -29,7 +29,8 @@ IDLE_CTRL = 0xE0040000
 # 拒绝出计划：它要 222..487 全 266 行才能重放整条链。上一版写的是 486，取证永远差一行。
 FF_ROW_MIN, FF_ROW_MAX = 222, 487
 ROW_COUNT = 512
-# 全表取证只读一遍，复核改成抽样：窗口是易失的，多读一遍全表等于多把它暴露一倍时间。
+# 全表取证只读一遍，复核改成抽样：关掉窗口的是 PEX_RST、加载驱动、热重启这三样，不是读表
+# 本身（实测开窗 40 分钟后照样取证），所以没必要为"少花时间"付两遍全表的代价。
 # 怀疑 CMD_READ 本身不稳的时候再用 --twice 走第二遍全表。
 REVERIFY_ROWS = 32
 PROGRAM_TIMEOUT_S = 10.0
@@ -125,7 +126,7 @@ def rir_report(dump: dict, defective: int | None = None) -> list:
                             RIR_FBP_DEFECTIVE_BIT + f["fbp"], f["record"]))
         need = max(0, len(fixes) - 2)
         free = len(info["free"])
-        lines.append("   64→80 GiB 要救回 %d 块 = %d 槽，可用空槽 %d ⇒ %s"
+        lines.append("   64→80 GiB 需要恢复 %d 块 = %d 槽，可用空槽 %d ⇒ %s"
                      % (need, need, free,
                         "本来就是 10 块，不需要 RIR" if not need else
                         ("有路（还差『哪几块真是好的』这个判据）" if free >= need else
@@ -441,8 +442,9 @@ def capture(macro, first: int = 0, last: int = ROW_COUNT - 1, *, sense: bool = T
             log=print) -> tuple:
     """全表取证：CMD_SENSE → 一遍 CMD_READ → 抽样复核 → 复判窗口。返回 (rows, meta, problems)。
 
-    一遍就够：这份表是烧写的依据，而它读的是易失窗口里的镜像 —— 读两遍换来的不是可信度，
-    是把窗口多暴露一倍时间。可信度由抽样复核（默认 32 行）与收尾复判窗口来担保。
+    一遍就够：这份表是烧写的依据，读两遍不提高可信度，只多花一遍时间。可信度由抽样复核
+    （默认 32 行）与收尾复判窗口担保：窗口没有时间限制（实测开窗 40 分钟后仍可烧写），
+    停摆与毒态会在复判里暴露，那才是这一遍要防的情况。
 
     CMD_SENSE 必须在读表之前：它把 ENABLE_FUSE_PROGRAM 唤回融合值 1 而 DSOV 保持 0，
     没 SENSE 就读出来的表，和 burn 那一刻看到的不是一回事。收尾再发一次并把 DSOV/CRC

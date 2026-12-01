@@ -28,7 +28,7 @@ class Link:
         return str((self.status().get("net") or {}).get("build", ""))
 
     def reset(self, hold_s: float = 2) -> None:
-        """请板子拉一次 PEX_RST：只拉低再释放，别的一律不做。"""
+        """请求板子拉一次 PEX_RST：只拉低再释放，不做其他操作。"""
         self.cmd("j")
         time.sleep(hold_s)
         self.cmd("J")

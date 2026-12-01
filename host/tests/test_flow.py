@@ -14,7 +14,10 @@ from ga100vfi.board import BoardError
 from ga100vfi.classify import UNREADABLE, Poisoned, Verdict
 
 CFG = dict(policy.PACING, verdict_wait_s=2, poll_s=0.01, first_read_s=0, stable_s=0,
-           presence_grace_s=0.05, post_shot_grace_s=0.05, card_settle_s=0)
+           presence_grace_s=0.05, post_shot_grace_s=0.05, card_settle_s=0,
+           dead_s=1, recover_hold_s=0, recover_hold_max_s=0, recover_wait_s=0.05,
+           revive_max=1)
+HEALTHY = 0x20C2
 
 UNDER = Verdict(dsov=1, fpf_row=0, dsov_writeback=1, priv_mask=UNREADABLE,
                 crc_status=0x55, writeback_probed=True)
@@ -43,8 +46,10 @@ class Board:
         self.async_stop = async_stop
         self.busy_polls, self.busy_left = busy_polls, busy_polls
         self.stopping = False
+        self.stop_requested = False
         self.max, self.done = 1, 1
         self.starts, self.verdicts, self.stops, self.cmds = [], [], [], []
+        self.events = []                 # start/stop/verdict 的先后：红线 3 要看顺序
 
     def status(self):
         if self.stopping:
@@ -64,6 +69,8 @@ class Board:
         if self.status_json["campaign"].get("running"):
             raise BoardError("HTTP Error 409: Conflict")
         self.starts.append(dict(params))
+        self.events.append("start")
+        self.stop_requested = False
         self.max = int(params.get("max", 1))
         self.done = 1
         c = self.status_json["campaign"]
@@ -77,10 +84,17 @@ class Board:
         return "campaign started"
 
     def verdict(self, session, attempt, word):
-        """判决收下之后，板子自己走这一轮的下一发，直到 max。"""
+        """判决收下之后，板子自己走这一轮的下一发，直到 max。
+
+        已经 `op=stop` 的那一轮把后来的判决当 stale（固件 campaign_submit_verdict 里
+        stop_requested 那条分支）：红线 3 要能被测出来，替身就得照这条规矩说话。
+        """
         self.verdicts.append((session, attempt, word))
+        self.events.append("verdict")
         c = self.status_json["campaign"]
-        if not self.accepts:
+        if not self.accepts or self.stop_requested:
+            # 固件只在该轮已经不收判决时才答 False（stop 已置起）：拒收 = 这一轮已经收掉了
+            c.update(running=False, awaiting_verdict=False)
             return False
         more = self.asks_for_verdict and self.done < self.max
         c.update(awaiting_verdict=more, running=more, phase="wait_host" if more else "limit")
@@ -91,6 +105,8 @@ class Board:
 
     def stop(self):
         self.stops.append(1)
+        self.events.append("stop")
+        self.stop_requested = True
         if self.async_stop:
             self.stopping = True
             self.busy_left = self.busy_polls
@@ -139,11 +155,19 @@ def pf():
 
 
 @contextlib.contextmanager
-def bench(bus=None, verdicts=(), ids=(0x10DE, 0x20C2)):
+def bench(bus=None, verdicts=(), ids=None):
+    """假总线 + 假配置空间。`ids` 是一串"每次读 config 读到什么"，最后一个粘住：
+    毒态 → 按复位 → 健康 这种情节就是 [(0x10DE, 0x2080), (0x10DE, 0x20C2)]。
+    """
     bus = bus or Bus()
     queue = iter(verdicts)
+    seq = list(ids) if ids else [(0x10DE, HEALTHY)]
+
+    def read_ids(_bdf):
+        return seq.pop(0) if len(seq) > 1 else seq[0]
+
     with patch.object(flow, "on_bus", lambda bdf: bus.present), \
-            patch.object(flow, "config_id", lambda bdf: ids), \
+            patch.object(flow, "config_id", read_ids), \
             patch.object(flow, "ensure_memory_enable",
                          lambda bdf: {"after": 6, "bar0_ok": True}), \
             patch.object(flow, "restore",
@@ -163,18 +187,33 @@ class Gates(unittest.TestCase):
             flow.preflight(Board(baud=100000), "0000:01:00.0", **pf())
         self.assertIn("1000000", str(cm.exception))
 
-    def test_a_shot_left_awaiting_a_verdict_is_not_double_started(self):
+    def test_a_shot_left_awaiting_a_verdict_is_stopped_not_fatal(self):
+        """上一发被打断在判决之前：未收尾的战役由闸门自己收，不要求先手动 stop。"""
         b = Board()
         b.status_json["campaign"].update(running=True, awaiting_verdict=True,
-                                         phase="wait_host")
-        with bench(), self.assertRaises(flow.Stop) as cm:
-            flow.preflight(b, "0000:01:00.0", **pf())
-        self.assertIn("ga100vfi stop", str(cm.exception))
+                                        phase="wait_host")
+        with bench():
+            flow.preflight(b, "0000:01:00.0", cfg=CFG, **pf())
+        self.assertEqual(b.stops, [1])
+        self.assertEqual(b.starts, [])            # 闸门只收账，不发东西
 
-    def test_poison_is_seen_in_config_before_opening_bar0(self):
-        with bench(ids=(0x10DE, 0x2080)), self.assertRaises(flow.Stop) as cm:
-            flow.preflight(Board(), "0000:01:00.0", fw=policy.FW, baud=0, wait_card_s=1)
-        self.assertIn("2080", str(cm.exception))
+    def test_a_poisoned_id_is_recovered_not_fatal(self):
+        """毒态指纹（10de:2080）不中断：请求板子按复位，回到 20c2 即过闸门，全程不开 BAR0。"""
+        b = Board()
+        with bench(ids=[(0x10DE, 0x2080), (0x10DE, HEALTHY)]), \
+                patch.object(flow, "read_state", side_effect=AssertionError("不该开 BAR0")):
+            flow.preflight(b, "0000:01:00.0", fw=policy.FW, baud=0, wait_card_s=0, cfg=CFG)
+        self.assertTrue([c for c in b.cmds if str(c).startswith("reset")],
+                        "毒态未触发板子复位请求")
+
+    def test_a_card_that_never_comes_back_is_a_cold_boot_not_a_coordinate(self):
+        """无法恢复的判据是"累计读不回设备的时长"用完：提示是断电，不是换坐标。"""
+        with bench(ids=[None]), self.assertRaises(flow.Stop) as cm:
+            flow.preflight(Board(), "0000:01:00.0", fw=policy.FW, baud=0, wait_card_s=0,
+                           cfg=dict(CFG, dead_s=0.2))
+        self.assertIn("断电", str(cm.exception))
+        self.assertIn("不在总线上", str(cm.exception))    # 消息里要看得见它读到了什么
+        self.assertIn("别换坐标", str(cm.exception))
 
 
 class OneShot(unittest.TestCase):
@@ -243,7 +282,7 @@ class Loop(unittest.TestCase):
         self.assertIn("w", b.cmds)
 
     def test_a_hit_prints_the_commands_for_everything_after_it(self):
-        """判决当场把取证与后续命令摊开：窗口易失，人不该在这时候去翻手册。"""
+        """判决当场输出取证与后续命令：命令与路径都给全，此时不必查手册。"""
         b = Board()
         coords = iter([coord(), coord()])
         with bench(verdicts=(UNDER, WINDOW)):
@@ -255,27 +294,59 @@ class Loop(unittest.TestCase):
         self.assertIn("fuse burn", text)
         self.assertIn(os.path.join(self.out, "window"), text)   # 目录都给全，抄了就能跑
 
-    def test_a_poison_is_ledgered_before_everything_stops(self):
+    def test_a_poison_is_ledgered_and_the_search_keeps_going(self):
+        """毒态 = 这一发没读到：记入台账、停火、按复位恢复，然后继续搜索。"""
+        b = Board()
+        coords = iter([coord(), coord(), coord()])
+        with bench(ids=[(0x10DE, HEALTHY), (0x10DE, 0x2080), (0x10DE, HEALTHY)]), \
+                patch.object(flow, "read_state",
+                             side_effect=[UNDER, Poisoned("FUSECTRL=0xbadf510e"), UNDER]):
+            res = flow.run(b, "0000:01:00.0", lambda: next(coords, None), 5, CFG,
+                           self.out, pf())
+        self.assertEqual([r.word for r in res], ["under", "lost", "under"])
+        self.assertIn("0xbadf510e", res[1].note)
+        self.assertIn("不再读 BAR0", res[1].note)
+        self.assertEqual(b.verdicts, [(7, 1, "under"), (7, 2, "lost"), (7, 3, "under")])
+        self.assertTrue([c for c in b.cmds if str(c).startswith("reset")])
+        with open(os.path.join(self.out, "shots.tsv"), encoding="utf-8") as f:
+            self.assertEqual(len(f.read().splitlines()), 3)
+
+    def test_the_budget_is_unreachable_time_not_a_number_of_accidents(self):
+        """`dead_s` 算的是读不回设备的时长：预算用完就退出，那一发照样进台账。"""
         b = Board()
         coords = iter([coord(), coord()])
-        with bench(), patch.object(flow, "read_state",
-                                   side_effect=Poisoned("FUSECTRL=0xbadf510e")), \
-                self.assertRaises(Poisoned):
-            flow.run(b, "0000:01:00.0", lambda: next(coords), 5, CFG, self.out, pf())
+        with bench(ids=[(0x10DE, HEALTHY), (0x10DE, 0x2080)]), \
+                patch.object(flow, "read_state",
+                             side_effect=[UNDER, Poisoned("FUSECTRL=0xbadf510e")]):
+            with self.assertRaises(flow.Stop) as cm:
+                flow.run(b, "0000:01:00.0", lambda: next(coords), 5,
+                         dict(CFG, dead_s=0), self.out, pf())
+        self.assertIn("断电", str(cm.exception))
+        self.assertIn("毒态指纹", str(cm.exception))      # 消息里要说清它读到了什么
+        with open(os.path.join(self.out, "shots.tsv"), encoding="utf-8") as f:
+            self.assertEqual(len(f.read().splitlines()), 2)
+
+    def test_the_fire_is_stopped_before_the_verdict_is_posted(self):
+        """红线 3：停火先于交判决。否则判决一交回，板子立刻朝一只已经离链的卡再打一发。"""
+        b = Board()
+        with bench(b.bus), patch.object(flow, "read_state",
+                                        side_effect=Bar0Unavailable("等不到配置空间应答")):
+            flow.fire(b, "0000:01:00.0", coord(), CFG)
+        self.assertEqual(b.events, ["start", "stop", "verdict"])
+
+    def test_a_card_that_will_not_come_back_ends_the_run_with_a_cold_boot(self):
+        """闸门时活着、打完第一发就再也读不回：一发行进台账，然后是要断电，不是换坐标。"""
+        b = Board(asks_for_verdict=False)
+        coords = iter([coord(), coord()])
+        with bench(b.bus, ids=[(0x10DE, HEALTHY), None]), \
+                patch.object(flow, "read_state", side_effect=AssertionError):
+            with self.assertRaises(flow.Stop) as cm:
+                flow.run(b, "0000:01:00.0", lambda: next(coords), 5, CFG, self.out, pf())
         self.assertEqual(len(b.starts), 1)
-        self.assertEqual(b.verdicts, [])
+        self.assertIn("断电", str(cm.exception))
+        self.assertIn("别换坐标", str(cm.exception))
         with open(os.path.join(self.out, "shots.tsv"), encoding="utf-8") as f:
             self.assertEqual(len(f.read().splitlines()), 1)
-
-    def test_one_lost_card_stops_the_firing(self):
-        b = Board(asks_for_verdict=False, present_after_start=False)
-        coords = iter([coord(), coord()])
-        with bench(b.bus), patch.object(flow, "revive", lambda board, bdf, cfg: False):
-            with patch.object(flow, "read_state", side_effect=AssertionError):
-                with self.assertRaises(flow.Stop) as cm:
-                    flow.run(b, "0000:01:00.0", lambda: next(coords), 5, CFG, self.out, pf())
-        self.assertEqual(len(b.starts), 1)
-        self.assertIn("叫不回", str(cm.exception))
 
 
 class Health(unittest.TestCase):
@@ -293,8 +364,8 @@ class Health(unittest.TestCase):
         self.assertIn("开不上", out["mem_decode"])
 
     def test_status_never_opens_bar0_on_a_poisoned_id(self):
-        with bench(ids=(0x10DE, 0x2080)), patch.object(flow, "read_state",
-                                                      side_effect=AssertionError):
+        with bench(ids=[(0x10DE, 0x2080)]), patch.object(flow, "read_state",
+                                                        side_effect=AssertionError):
             out = flow.status(Board(), "0000:01:00.0")
         self.assertIn("毒态", out["window"])
 
@@ -401,9 +472,8 @@ class Burst(unittest.TestCase):
             res = flow.run(b, "0000:01:00.0", nxt, 3, CFG, self.out, pf(),
                            on_result=lambda r: spent.update(n=spent["n"] + 1))
         self.assertEqual([r.word for r in res], ["lost"] * 3)
-        self.assertEqual(len(b.starts), 3)
-        self.assertEqual(len(b.verdicts), 3)
-        self.assertEqual(len(b.stops), 3)
+        # 每一发都是：开一轮 → 先停火 → 再交判决（板子这时已把判决当 stale）→ 退出前再补一次 stop
+        self.assertEqual(b.events, ["start", "stop", "verdict"] * 3 + ["stop"])
 
 
     def test_a_void_is_ledgered_but_the_run_keeps_going(self):

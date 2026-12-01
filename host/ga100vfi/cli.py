@@ -1,11 +1,15 @@
 """命令行入口：一条命令完成部署后要做的事。
 
-    python -m ga100vfi search  --board http://<IP> --bdf <BDF>      # 自动寻坐标
+    python -m ga100vfi scan                                            # 找板子与卡，写 ~/ga100vfi/config.json
+    python -m ga100vfi search                                          # 整带均匀散布，直到窗口打开
     python -m ga100vfi shot    --board http://<IP> --bdf <BDF> --vd 372 --delay 64
-    python -m ga100vfi status  --board http://<IP> --bdf <BDF>
-    python -m ga100vfi search  --port /dev/ttyACM0 --bdf <BDF>      # 没配 WiFi 走串口
-    python -m ga100vfi window  --bdf <BDF> -o DIR                   # 命中后取证（只读）
-    python -m ga100vfi fuse    --bdf <BDF> burn snap.json plan.json # 烧写（不可逆）
+    python -m ga100vfi status                                          # 板子 + 卡 + 窗口判据
+    python -m ga100vfi search  --port /dev/ttyACM0                      # 没配 WiFi 走串口
+    python -m ga100vfi window  -o DIR                                   # 命中后取证（只读）
+    python -m ga100vfi fuse    burn snap.json plan.json                 # 烧写（不可逆）
+
+地址有两个出处，都不必人工记录：`--board`/`--bdf` 显式给出，否则读环境变量 `BOARD`/`BDF`，
+再否则读 `scan` 写在 `~/ga100vfi/config.json` 里的那份。
 """
 from __future__ import annotations
 
@@ -15,7 +19,7 @@ import os
 import sys
 import time
 
-from . import flow, policy, search
+from . import discover, flow, policy, search
 from .bar0 import DEFAULT_BDF, Bar0, Bar0Unavailable, ensure_memory_enable, restore
 from .board import Board, BoardError
 from .classify import FuseControllerStop, snapshot
@@ -27,15 +31,25 @@ def _echo(text: str) -> None:
 
 
 def _board(a):
-    port = getattr(a, "port", "")
+    port = getattr(a, "port", "") or ""
+    url = getattr(a, "board", "") or os.environ.get("BOARD") or ""
+    if not port and not url:
+        cfg = discover.load_config()                      # scan 写的那份；没有就算了
+        port, url = cfg.get("port", ""), cfg.get("board", "")
     if port:
         from .uart import UartBoard
         return UartBoard(port, echo=_echo if getattr(a, "echo", False) else None)
-    url = a.board or os.environ.get("BOARD")
     if not url:
-        raise SystemExit("要联系毛刺板：--board http://<设备IP>（或环境变量 BOARD），"
-                         "没配 WiFi 就 --port /dev/ttyACM0")
+        raise SystemExit("要联系毛刺板：`python3 -m ga100vfi scan` 扫一下（它把地址写进 "
+                         f"{discover.config_path()}），或显式 --board http://<设备IP>"
+                         "（环境变量 BOARD），没配 WiFi 就 --port /dev/ttyACM0")
     return Board(url)
+
+
+def _bdf(a) -> str:
+    """目标卡的 BDF：命令行 > 环境变量 > scan 落的那份 > 编译期默认值。"""
+    return (getattr(a, "bdf", "") or os.environ.get("BDF")
+            or discover.load_config().get("bdf") or DEFAULT_BDF)
 
 
 def _cfg(a) -> dict:
@@ -43,6 +57,8 @@ def _cfg(a) -> dict:
     cfg["first_read_s"] = a.first_read
     cfg["confirm_reads"] = a.confirm_reads
     cfg["settle_ms"] = a.settle_ms
+    cfg["dead_s"] = a.dead_s
+    cfg["recover"] = not a.no_recover
     return cfg
 
 
@@ -59,7 +75,8 @@ def _pf_kwargs(a) -> dict:
 def cmd_search(a) -> int:
     b = policy.bounds(min_v=a.min_v, max_v=a.max_v, min_delay=a.min_delay,
                       max_delay=a.max_delay, cycle_shots=a.max_shots, pw=a.pw,
-                      min_pw=a.min_pw, max_pw=a.max_pw, pulses=a.pulses)
+                      min_pw=a.min_pw, max_pw=a.max_pw, pulses=a.pulses,
+                      strategy=a.strategy)
     sr = search.Search(a.state, b, seed=a.seed)
     print(sr.report().splitlines()[0])
     out = _out_dir(a, "search")
@@ -107,6 +124,41 @@ def cmd_status(a) -> int:
     if os.path.exists(a.state):
         print(search.Search(a.state).report())
     return 0
+
+
+def cmd_scan(a) -> int:
+    """什么都不用知道的第一步：板子在串口上自报 ip，卡在 sysfs 里自报 BDF。"""
+    if a.wifi:
+        port = a.port or next(iter(discover.serial_ports()), "")
+        if not port:
+            print("配网要串口：插上 USB 线再 scan，或 --port /dev/ttyACM0", file=sys.stderr)
+            return 2
+        print(f"在 {port} 上把板子接到 {a.wifi} …")
+        got = discover.set_wifi(port, a.wifi, a.wifi_pass)
+        print("  " + (got.get("error") or f"已连上，ip={got['ip']}"))
+    also = [x for x in (a.board, os.environ.get("BOARD"),
+                        discover.load_config().get("board")) if x]
+    found = discover.scan(ports=[a.port] if a.port else None, timeout=a.timeout, also=also)
+    print(discover.report(found))
+    cfg = {"found_at": found["found_at"]}
+    for key in ("board", "port", "bdf"):
+        if found.get(key):
+            cfg[key] = found[key]
+    if found.get("card"):
+        cfg["card"] = {"device": hex(found["card"]["device"]),
+                       "poisoned": found["card"]["poisoned"]}
+    if a.no_save:
+        return 0 if cfg.get("bdf") and (cfg.get("board") or cfg.get("port")) else 2
+    path = discover.save_config(cfg)
+    print(f"已写 {path}：")
+    print(json.dumps(cfg, indent=2, ensure_ascii=False))
+    if a.env:
+        env = os.path.splitext(path)[0] + ".sh"
+        with open(env, "w", encoding="utf-8") as f:
+            f.write(discover.env_sh(cfg))
+        print(f"可 source 的一份在 {env}（不 source 也行，子命令自己会读 config.json）")
+    print("下一步：python3 -m ga100vfi status")
+    return 0 if cfg.get("bdf") and (cfg.get("board") or cfg.get("port")) else 2
 
 
 def cmd_window(a) -> int:
@@ -163,12 +215,13 @@ def cmd_burn_status(a) -> int:
 def cmd_dry(a) -> int:
     print(search.Search(a.state, policy.bounds(min_v=a.min_v, max_v=a.max_v,
                                               min_delay=a.min_delay,
-                                              max_delay=a.max_delay)).dry(a.shots))
+                                              max_delay=a.max_delay,
+                                              strategy=a.strategy)).dry(a.shots))
     return 0
 
 
 def cmd_stop(a) -> int:
-    """收掉板子上挂着的那一轮（被打断在判决之前时最容易留下）。"""
+    """结束板上未收尾的那一轮战役（判决之前被打断时最容易留下）。"""
     b = _board(a)
     b.stop()
     if a.revert:
@@ -181,7 +234,7 @@ def cmd_reset(a) -> int:
     """让板子拉一次 PEX_RST：卡离链或 BAR0 读回全 1 时的第一下，不碰电压、不 rescan。"""
     b = _board(a)
     if (b.campaign_state() or {}).get("running"):
-        print("板子上还挂着战役：先 `ga100vfi stop`（战役执行期间按复位等于改那一发）",
+        print("板上仍有未收尾战役：先执行 `ga100vfi stop`（战役执行期间按复位会改变这一发）",
               file=sys.stderr)
         return 3
     b.reset(a.hold)
@@ -223,9 +276,10 @@ def cmd_fuse(a) -> int:
 
 
 def cmd_flash(a) -> int:
-    url = (a.board or os.environ.get("BOARD") or "").rstrip("/")
+    url = (a.board or os.environ.get("BOARD")
+           or discover.load_config().get("board") or "").rstrip("/")
     if not url:
-        print("OTA 只走 HTTP：--board http://<设备IP>", file=sys.stderr)
+        print("OTA 只走 HTTP：--board http://<设备IP>（或先 `ga100vfi scan`）", file=sys.stderr)
         return 2
     with open(a.img, "rb") as f:
         blob = f.read()
@@ -247,22 +301,28 @@ def cmd_flash(a) -> int:
 
 def _common(p, board=True):
     if board:
-        p.add_argument("--board", default="", help="毛刺板地址（http://<IP>），或环境变量 BOARD")
+        p.add_argument("--board", default="", help="毛刺板地址（http://<IP>），或环境变量 BOARD；"
+                                                  "都没有时用 scan 写的那份")
         p.add_argument("--port", default=os.environ.get("GA_PORT", ""),
                        help="串口通道（/dev/ttyACM0 或 COM7）：给了它就不看 --board")
-        p.add_argument("--echo", action="store_true", help="把板子串口说的话转到 stderr")
-    p.add_argument("--bdf", default=os.environ.get("BDF", DEFAULT_BDF), help="目标卡 PCIe BDF")
+        p.add_argument("--echo", action="store_true", help="把板子串口的非回话输出转到 stderr")
+    p.add_argument("--bdf", default="", help="目标卡 PCIe BDF（默认按 BDF 环境变量 / scan 的结果）")
     p.add_argument("--expect-fw", default=policy.FW, help=f"期望固件版本（{policy.FW}，any 放行）")
     p.add_argument("--expect-baud", type=int, default=policy.BAUD,
                    help=f"期望 I2C 速率（{policy.BAUD}，0 放行）")
     p.add_argument("--wait-card", type=int, default=policy.PACING["wait_card_s"],
-                   help="等卡回到 PCIe 的秒数")
+                   help="开火前只等待卡回链的秒数（到点转入自愈）")
     p.add_argument("--settle-ms", type=int, default=policy.PACING["settle_ms"],
                    help="板子打完一发到要判决之间的静默")
     p.add_argument("--first-read", type=float, default=policy.PACING["first_read_s"],
                    help="一发之后到第一次开 BAR0 的秒数（红线：卡还在自己的启动窗里时读熔丝块）")
     p.add_argument("--confirm-reads", type=int, default=policy.PACING["confirm_reads"],
                    help="对熔丝块的读数次数：2 = 连读两次一致才盖章")
+    p.add_argument("--dead-s", type=float, default=policy.PACING["dead_s"],
+                   help=f"判决机累计读不回设备多少秒即认定无法恢复（默认 {policy.PACING['dead_s']}；"
+                        "每次恢复成功后重新计时）")
+    p.add_argument("--no-recover", action="store_true",
+                   help="读不回设备时直接退出，不执行复位恢复（用于对照实验）")
     p.add_argument("--out", default="", help="本次运行的证据目录")
     p.add_argument("--revert", action="store_true", help="收尾把 VRM 交回 PWM-VID（会关掉窗口）")
 
@@ -286,15 +346,20 @@ def main(argv=None) -> int:
     s.add_argument("--max-delay", type=int, default=None,
                    help=f"相位带上界 µs（默认 {policy.LIMITS['max_delay']}）")
     s.add_argument("--pw", type=int, default=None,
-                   help=f"脉宽种子 µs（默认 {policy.RECIPE['pw']}；规划器在 --min-pw..--max-pw 里搜它）")
+                   help=f"脉宽 µs（默认 {policy.RECIPE['pw']}；只给它就是钉住这一档，"
+                        "想让规划器换脉宽得显式给 --min-pw/--max-pw）")
     s.add_argument("--min-pw", type=int, default=None,
-                   help=f"脉宽下界 µs（默认 {policy.LIMITS['min_pw']}）")
+                   help=f"脉宽下界 µs（默认 {policy.LIMITS['min_pw']}：与上界同值 = 不搜脉宽，"
+                        "展开它才是拿发数换脉宽信息）")
     s.add_argument("--max-pw", type=int, default=None,
                    help=f"脉宽上界 µs（默认 {policy.LIMITS['max_pw']}）")
     s.add_argument("--pulses", type=int, default=None,
                    help=f"一发里几个脉冲（默认 {policy.RECIPE['pulses']}，固件允许 1..16）")
+    s.add_argument("--strategy", default=policy.LIMITS["strategy"],
+                   help=f"坐标选择策略（默认 {policy.LIMITS['strategy']}：整带均匀散布，判决词不收窄范围；"
+                        f"{policy.STRATEGIES[1]}：带内收窄，用发数换信息）")
     s.add_argument("--max-shots", type=int, default=policy.LIMITS["cycle_shots"],
-                   help="本次（一个电源周期）最多打几发")
+                   help=f"本次（一个电源周期）最多打几发（默认 {policy.LIMITS['cycle_shots']}）")
     _common(s)
     s.set_defaults(fn=cmd_search)
 
@@ -320,11 +385,11 @@ def main(argv=None) -> int:
 
     w = sub.add_parser("window", help="命中后取证（只读）")
     w.add_argument("-o", "--out", required=True, help="取证目录")
-    w.add_argument("--bdf", default=os.environ.get("BDF", DEFAULT_BDF))
+    w.add_argument("--bdf", default="")
     w.set_defaults(fn=cmd_window)
 
     bs = sub.add_parser("verify", help="只读一次窗口判据")
-    bs.add_argument("--bdf", default=os.environ.get("BDF", DEFAULT_BDF))
+    bs.add_argument("--bdf", default="")
     bs.set_defaults(fn=cmd_burn_status)
 
     d = sub.add_parser("dry", help="不开火：列出接下来 N 发的坐标")
@@ -335,9 +400,20 @@ def main(argv=None) -> int:
     d.add_argument("--max-v", type=int, default=None)
     d.add_argument("--min-delay", type=int, default=None)
     d.add_argument("--max-delay", type=int, default=None)
+    d.add_argument("--strategy", default=policy.LIMITS["strategy"])
     d.set_defaults(fn=cmd_dry)
 
-    sp = sub.add_parser("stop", help="收掉板子上挂着的那一轮战役（被打断在判决之前时用它）")
+    sc = sub.add_parser("scan", help="找板子与卡：扫串口、认本机那张卡、写 config.json")
+    sc.add_argument("--port", default=os.environ.get("GA_PORT", ""), help="只扫这个串口")
+    sc.add_argument("--board", default="", help="额外复核这个地址（上次记录里的会自动试）")
+    sc.add_argument("--wifi", default="", help="在串口上把板子接到这个 SSID（不必开配置页面）")
+    sc.add_argument("--wifi-pass", default="", help="--wifi 的口令")
+    sc.add_argument("--timeout", type=float, default=2.0, help="每个串口/每个地址等多久")
+    sc.add_argument("--no-save", action="store_true", help="只看不写 config.json")
+    sc.add_argument("--env", action="store_true", help="另外写一份可 source 的 env.sh")
+    sc.set_defaults(fn=cmd_scan)
+
+    sp = sub.add_parser("stop", help="结束板上未收尾的那一轮战役（判决之前被打断时用它）")
     _common(sp)
     sp.set_defaults(fn=cmd_stop)
 
@@ -345,7 +421,7 @@ def main(argv=None) -> int:
     r.add_argument("--hold", type=float, default=2.0,
                    help="拉低几秒；毒态（device id 读成 0x2080）按 5 s")
     r.add_argument("--settle", type=float, default=4.0,
-                   help="释放后最多等几秒让卡回链（顺带照内核那份地址重写 BAR0）")
+                   help="释放后最多等几秒让卡回链（并按内核记录的地址重写 BAR0）")
     _common(r)
     r.set_defaults(fn=cmd_reset)
 
@@ -367,11 +443,13 @@ def main(argv=None) -> int:
     f.set_defaults(fn=cmd_flash)
 
     b = sub.add_parser("fuse", help="熔丝操作（status/capture/crosscheck/burn/diffrows/wake/rir）")
-    b.add_argument("--bdf", default=os.environ.get("BDF", DEFAULT_BDF))
+    b.add_argument("--bdf", default="")
     b.add_argument("rest", nargs=argparse.REMAINDER)
     b.set_defaults(fn=cmd_fuse)
 
     a = p.parse_args(argv)
+    if hasattr(a, "bdf"):
+        a.bdf = _bdf(a)
     try:
         return a.fn(a)
     except KeyboardInterrupt:
@@ -384,8 +462,9 @@ def main(argv=None) -> int:
         print(f"[停] {exc}", file=sys.stderr)
         return 2
     except BoardError as exc:
-        print(f"[停] {exc}\n     板子没答上：ping 一下、看页面还在不在；"
-              "台账已写到这里，重跑同一条命令即接着做", file=sys.stderr)
+        print(f"[停] {exc}\n     板子没答上：ping 一下、看页面还在不在；不知道地址就 "
+              "`python3 -m ga100vfi scan`；台账已写到这里，重跑同一条命令即接着做",
+              file=sys.stderr)
         return 3
 
 

@@ -1,12 +1,18 @@
-"""核心自动化流程：闸门 → 开火 → 判决 → 记账。一发一条记录，命中即停手。
+"""核心自动化流程：闸门 → 开火 → 判决 → 记账 →（读不回就）自愈。
 
 红线在这里的落点：
-  * 判决只由插着卡的主机给出；FUSECTRL 非 IDLE 立即停，不再读第二次 BAR0。
+  * 判决只由插着卡的主机给出；FUSECTRL 非 IDLE 立即停读，不再读第二次 BAR0。
   * 每次开 BAR0 之前先看配置空间答不答 10de（bar0.py 的闸门）。
-  * 反应（DSOV 离开健康值 / over / hit / goldilocks）= 当发停手，不补发。
+  * 命中（hit/goldilocks）= 当发停止开火，不补发。
+  * 停火先于交判决：判决一交回板子就打下一发，所以要让这一发是最后一发就先 `op=stop`。
+
+自愈（Recoverer）把"卡离链 / 熔丝控制器毒态 / 窗口内宏停摆"都按**这一发没读到**处理，
+不视为"这条命令该结束"：收尾战役 → 按住 PEX_RST 再释放 → 只读配置空间确认它回到 10de:20c2。
+判据是"判决机累计多久读不回设备"（cfg["dead_s"]），与出现几次毒态无关：复位后回得来就
+继续，无法恢复才退出；退出提示只有一条 —— 整机断电 ≥30 s。
 
 同一坐标连打几发时走一次战役（burst）：板子自己走第 2..N 发，判决仍逐发交回，
-所以逐发判据一条不少，省的只是战役建立与 HTTP 往返。
+所以逐发判据一条不少，节省的只是战役建立与 HTTP 往返。
 """
 from __future__ import annotations
 
@@ -24,9 +30,13 @@ from .classify import (BOARD_WORD, FUSECTRL, UNREADABLE, FuseControllerStop, Ver
                        attempt_outcome, classify, require_usable_ctrl)
 
 HEALTHY_DEVICE_ID = 0x20C2
+HEALTHY_IDS = (0x10DE, HEALTHY_DEVICE_ID)
 
 # 台账里 t(...) 的分段顺序：等判决窗口 → 等卡回链 → 读判据 → 交回判决 → 这一发总时长
 TIMING = ("await", "link", "read", "post", "total")
+
+# 这些判决词意味着"这一发是这一轮的最后一发"：交判决之前先 op=stop，否则板子立刻自己打下一发
+TERMINAL = ("void", "lost")
 
 
 def now() -> str:
@@ -35,7 +45,7 @@ def now() -> str:
 
 
 class Stop(RuntimeError):
-    """闸门或红线要求停手：消息里写清了下一步做什么。"""
+    """闸门或红线要求停止开火：消息里写明下一步做什么。"""
 
 
 @dataclass
@@ -82,23 +92,122 @@ def config_id(bdf: str):
     return device_ids(bdf)
 
 
-def wait_card(board: Board, bdf: str, timeout: float) -> None:
-    """等卡回到 PCIe：判据是配置空间应答，中途只请板子按一次 PEX_RST（rescan 挂死过整机）。"""
-    t0 = time.monotonic()
-    nudged = False
-    while time.monotonic() - t0 < timeout:
-        if on_bus(bdf):
+def healthy(bdf: str) -> bool:
+    """配置空间答 10de:20c2 = 卡活着且熔丝控制器没毒化。不开 BAR0 就能知道。"""
+    return config_id(bdf) == HEALTHY_IDS
+
+
+def _seen(bdf: str) -> str:
+    ids = config_id(bdf)
+    if ids is None:
+        return "不在总线上"
+    if ids == HEALTHY_IDS:
+        return "10de:20c2"
+    if ids[0] == 0x10DE:
+        return f"10de:{ids[1]:#06x}（毒态指纹）"
+    return f"{ids[0]:#06x}:{ids[1]:#06x}"
+
+
+class Recoverer:
+    """设备读不回时的一轮一轮救援：按住 PEX_RST 再释放，只读配置空间确认。
+
+    预算是**累计读不回设备的时长**（`dead_s`）：每次恢复成功就清零。所以"出现过一次毒态"
+    不构成退出理由，"打 200 发每次都短暂离链又恢复"也不构成 —— 只有长时间反复读不回
+    设备才算无法恢复，此时需要的是断电 ≥30 s，不是一条新命令。
+    """
+
+    def __init__(self, board: Board, bdf: str, cfg: dict):
+        self.board, self.bdf, self.cfg = board, bdf, cfg
+        self.dead_at: float | None = None
+        self.rounds = 0
+
+    def left_s(self) -> float:
+        if self.dead_at is None:
+            return float(self.cfg["dead_s"])
+        return self.dead_at + self.cfg["dead_s"] - time.monotonic()
+
+    def spent(self) -> bool:
+        return self.dead_at is not None and self.left_s() <= 0
+
+    def _lost(self) -> None:
+        self.dead_at = self.dead_at or time.monotonic()
+
+    def _back(self) -> None:
+        self.dead_at, self.rounds = None, 0
+
+    def ensure(self, grace_s: float = 0.0) -> None:
+        """要开火了，卡必须先以 10de:20c2 待在总线上；预算花光才 Stop。
+
+        `grace_s` 是纯等待的那一段（刚上电时 link 训练与 POST 本来就要时间）；纯等待
+        结束才动复位，因为复位会打断一次本来就要成功的训练。
+        """
+        if healthy(self.bdf):
+            self._back()
             return
-        if not nudged and time.monotonic() - t0 > timeout / 2:
-            nudged = True
-            print("     配置空间不应答 → 请板子按住 PEX_RST 2 s 再释放")
-            board.reset(2)
-        time.sleep(1)
-    raise Stop(f"{bdf} 在 {timeout:.0f}s 内没回到 PCIe。先分清是叫得回还是叫不回："
-               "板子按 PEX_RST 后仍不答 = 整机断电 ≥30 s 再试。")
+        self._lost()
+        if grace_s > 0 and self._wait(grace_s):
+            return
+        if not self.cfg.get("recover", True):
+            raise Stop(self._dead("（--no-recover：这一轮没让它自愈）"))
+        while not self.spent():
+            hold = (self.cfg["recover_hold_s"] if self.rounds < 2
+                    else self.cfg["recover_hold_max_s"])
+            self.rounds += 1
+            print(f"     {_seen(self.bdf)}：读不回设备 → 按住 PEX_RST {hold:g} s 再释放"
+                  f"（第 {self.rounds} 轮，剩余预算 {max(0.0, self.left_s()):.0f} s）",
+                  flush=True)
+            if revive(self.board, self.bdf, dict(self.cfg, recover_hold_s=hold)):
+                self._back()
+                print("     已恢复（10de:20c2）：继续", flush=True)
+                return
+        raise Stop(self._dead())
+
+    def _wait(self, grace_s: float) -> bool:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < grace_s:
+            if healthy(self.bdf):
+                self._back()
+                return True
+            time.sleep(1)
+        return False
+
+    def _dead(self, why: str = "") -> str:
+        return (f"{self.bdf} 在 {self.cfg['dead_s']:.0f} s 里反复读不回设备（现在"
+                f"{_seen(self.bdf)}）{why}：这不是坐标问题，别换坐标。整机断电 ≥30 s"
+                " 再上电（重启判决机走 POST，拉的是同一根线），然后重跑同一条命令："
+                "状态在台账里，发数不重付。")
 
 
-def preflight(board: Board, bdf: str, fw: str, baud: int, wait_card_s: float) -> dict:
+def revive(board: Board, bdf: str, cfg: dict) -> bool:
+    """一次恢复：由板子按住 PEX_RST 再释放，等它回链。不碰电压、不 rescan（rescan 使整机挂死过）。
+
+    只读配置空间：毒态下每一次 BAR0 读都可能把上游挂死，而 device id 足够判它清没清。
+    `recover_wait_s` 是截止不是睡眠 —— 卡早回就早走。
+    """
+    for _ in range(cfg["revive_max"]):
+        board.reset(cfg["recover_hold_s"])
+        deadline = time.monotonic() + cfg["recover_wait_s"]
+        while time.monotonic() < deadline:
+            if healthy(bdf):
+                return True
+            time.sleep(cfg["poll_s"])
+    return False
+
+
+def wait_card(board: Board, bdf: str, timeout: float, rec: Recoverer | None = None) -> None:
+    """开火前等卡以 10de:20c2 待在 PCIe 上：判据是配置空间应答。
+
+    `timeout` 是白等窗口（刚上电时它本来就要时间），到点转入自愈。以前那种中途复位一次
+    然后继续等满 90 s 的写法，在真离链时只是延后发现问题。
+    """
+    (rec or Recoverer(board, bdf, dict(policy.PACING))).ensure(timeout)
+
+
+def preflight(board: Board, bdf: str, fw: str, baud: int, wait_card_s: float,
+              cfg: dict | None = None, rec: Recoverer | None = None) -> dict:
+    """发前闸门。配置类的不一致一发都不发就停；设备类的问题转入自愈。"""
+    cfg = cfg or dict(policy.PACING)
+    rec = rec or Recoverer(board, bdf, cfg)
     st = board.status()
     build = str((st.get("net") or {}).get("build", ""))
     if fw != "any" and build.split()[0:1] != [fw]:
@@ -110,18 +219,16 @@ def preflight(board: Board, bdf: str, fw: str, baud: int, wait_card_s: float) ->
                    "降级速率下每一发的沿宽与配方不可比：查上拉/线长/接线（--expect-baud 0 可放行）。")
     c = st.get("campaign") or {}
     if c.get("running"):
-        raise Stop(f"板子上还挂着一轮战役（phase={c.get('phase')} "
-                   f"awaiting_verdict={bool(c.get('awaiting_verdict'))}）：上一发被打断在判决之前。"
-                   "先 `python -m ga100vfi stop` 收掉它，再重跑这条命令。")
-    wait_card(board, bdf, wait_card_s)
+        # 上一发被打断在判决之前：闸门可以自己收尾，不要求先手动执行 stop
+        print(f"     上一轮未收尾（phase={c.get('phase')} awaiting_verdict="
+              f"{bool(c.get('awaiting_verdict'))}）→ op=stop 收尾", flush=True)
+        board.stop()
+        _wait_idle(board, cfg)
+    wait_card(board, bdf, wait_card_s, rec)
     if ensure_memory_enable(bdf) is None:
-        raise Stop(f"{bdf} 配置空间不可达（卡不在总线上）。")
-    ids = config_id(bdf)
-    if ids and ids[0] == 0x10DE and ids[1] != HEALTHY_DEVICE_ID:
-        raise Stop(f"{bdf} 读作 10de:{ids[1]:#06x}，不是 10de:{HEALTHY_DEVICE_ID:#06x}："
-                   "这是熔丝控制器毒化的指纹，禁止再读 BAR0。"
-                   "先 `ga100vfi reset --hold 5` 让板子按 PEX_RST，再重判。")
-    time.sleep(policy.PACING["card_settle_s"])
+        raise Stop(f"{bdf} 配置空间不可达（卡不在总线上）：整机断电 ≥30 s 再上电，"
+                   "然后重跑这条命令。")
+    time.sleep(cfg["card_settle_s"])
     return st
 
 
@@ -175,6 +282,10 @@ def judge(board: Board, bdf: str, token, cfg: dict, coord: dict,
           ms: dict | None = None) -> Result:
     """交回判决。台账词 = 判决词；交回板子的词过 BOARD_WORD（warm 对板子就是 under）。
 
+    读不到的一切形态（config 不答、BAR0 全 1、FUSECTRL 毒态/停摆）都落成 `lost` + 备注：
+    毒态不再中断这一轮搜索，它只是"这一发没读到"，交给 Recoverer 处理。从此刻起
+    到下一次开 BAR0 之前，判据只有配置空间。
+
     `ms` 里填三段计时：`link`（等卡回到 PCIe 并补 memory decode）、`read`（开 BAR0 读判据）、
     `post`（交回判决）。分段记下来才知道每一发的时间到底花在哪一段。
     """
@@ -195,6 +306,11 @@ def judge(board: Board, bdf: str, token, cfg: dict, coord: dict,
     except Bar0Unavailable as exc:
         ms["link"] = _lap(t0)
         note = str(exc)
+    except FuseControllerStop as exc:
+        ms["link"] = ms.get("link", 0)
+        note = f"{str(exc).splitlines()[0]}：不再读 BAR0，由板子执行复位恢复"
+    if word in TERMINAL:
+        board.stop()                      # 红线 3：停火先于交判决
     t0 = time.monotonic()
     ok = board.verdict(session, attempt, BOARD_WORD.get(word, word))
     ms["post"] = _lap(t0)
@@ -218,7 +334,7 @@ def _arm(board: Board, coord: dict, cfg: dict, times: int) -> int:
         reply = board.start(params)
     except BoardError as exc:
         if "409" not in str(exc):
-            raise Stop(f"开火失败，板子答不上来：{exc}")
+            raise Stop(f"开火失败，板子无应答：{exc}")
         _wait_idle(board, cfg)
         try:
             reply = board.start(params)
@@ -273,18 +389,16 @@ def _one(board: Board, bdf: str, coord: dict, cfg: dict, nack0: int) -> Result:
 def burst(board: Board, bdf: str, coord: dict, cfg: dict, times: int = 1):
     """一次战役连打 times 发同一坐标：一次 start，判决逐发交回，红线逐发仍然算。
 
-    板子自己走第 2..N 发（省掉每发一次战役建立与两次 HTTP 往返）。命中、反应、
-    没打出去、卡离链，任何一种都先 `op=stop` 把这一轮收干净再交回控制权：判决交回之后
-    板子是立刻自己打下一发的，不收干净下一轮就开不出来（409）。
+    板子自己走第 2..N 发（省掉每发一次战役建立与两次 HTTP 往返）。"这一发是这一轮的最后一
+    发"的那些情形（命中、没打出去、没读到）在 `_one`/`judge` 里就于交判决之前先 `op=stop`
+    了，所以这里交回控制权让 run 重新武装；未收尾时下一轮开不出来（409）。
     """
     nack0 = _arm(board, coord, cfg, times)
     for shot in range(times):
         r = _one(board, bdf, coord, cfg, nack0)
         yield r
-        if shot + 1 == times:
-            return
-        if r.word in policy.REACTIVE or r.word in ("void", "lost") or "判决未被接收" in r.note:
-            board.stop()
+        if (shot + 1 == times or r.word in TERMINAL or r.word in policy.HIT
+                or "判决未被接收" in r.note):
             return
         nack0 = int((board.campaign_state() or {}).get("nack") or 0)
 
@@ -294,26 +408,16 @@ def fire(board: Board, bdf: str, coord: dict, cfg: dict) -> Result:
     return next(iter(burst(board, bdf, coord, cfg)))
 
 
-def revive(board: Board, bdf: str, cfg: dict) -> bool:
-    """卡离链后最便宜的一下：只按 PEX_RST，不碰电压、不 rescan。"""
-    for _ in range(cfg["revive_max"]):
-        board.reset(0.2)
-        time.sleep(4)
-        if on_bus(bdf):
-            return True
-    return False
-
-
 def forensics(bdf: str, out_dir: str) -> str:
-    """命中当场把「用什么取证、之后用什么」摊开：窗口易失，人不该在这时候翻手册。"""
+    """命中当场输出取证与后续命令：命令与路径全部给出，不必此时查手册。"""
     d = os.path.join(out_dir, "window")
     rows = os.path.join(d, "rows.txt")
     return "\n".join([
-        "     取证（全只读；全表就一遍，CMD_SENSE 由 capture 自己发，收尾顺带复判窗口）：",
+        "     取证（全只读；全表读一遍，CMD_SENSE 由 capture 自己发，收尾复判窗口）：",
         f"       python3 -m ga100vfi window       --bdf {bdf} -o {d}",
         f"       python3 -m ga100vfi fuse capture --bdf {bdf} -o {rows}",
-        "     之后（计划要在开窗之前就备好：ffcalc gen → sim=SIMULATION OK → "
-        "verify=belongs to card）：",
+        "     之后（计划要 ffcalc gen → sim=SIMULATION OK → verify=belongs to card；窗口没有"
+        "时间限制，可在开窗之后完成，期间不要碰 PEX_RST 与驱动）：",
         f"       python3 -m ga100vfi fuse crosscheck --bdf {bdf} {rows} <plan.json>",
         f"       python3 -m ga100vfi fuse burn       --bdf {bdf} {rows} <plan.json> "
         "--rows <一条>   # 红线 10：先试烧一条并独立重读，再续烧其余",
@@ -322,8 +426,13 @@ def forensics(bdf: str, out_dir: str) -> str:
 
 def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
         preflight_kw: dict | None = None, revert: bool = False, on_result=None) -> list:
-    """主循环。next_coord() 给下一个坐标（dict 或 Burst，None 即收工），on_result(r) 每发一次。"""
-    preflight(board, bdf, **(preflight_kw or {}))
+    """主循环。next_coord() 给下一个坐标（dict 或 Burst，None 即结束），on_result(r) 每发一次。
+
+    退出条件只有三种：发数预算用完 / 命中 / 设备无法恢复（自愈预算花光）。其它异常
+    形态一律记入台账并继续。
+    """
+    rec = Recoverer(board, bdf, cfg)
+    preflight(board, bdf, cfg=cfg, rec=rec, **(preflight_kw or {}))
     os.makedirs(out_dir, exist_ok=True)
     tsv = os.path.join(out_dir, "shots.tsv")
     results, lost_streak, void_streak, spent = [], 0, 0, 0
@@ -348,15 +457,12 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
                     spent += 1
                     ledger(r)
                     if r.word in policy.HIT:
-                        print(f"== 窗口打开（{r.word}）：什么都别再动，先取证 ==")
+                        print(f"== 窗口打开（{r.word}）：什么都别再打，先取证 ==")
                         hit = r
-                        return results
-                    if r.word in policy.REACTIVE:
-                        print("== 有反应但未命中：停手，坐标由人挑 ==")
                         return results
                     if r.word == "void":
                         void_streak += 1
-                        print(f"     {r.note.split('：')[0]}：不算数据，接着打"
+                        print(f"     {r.note.split('：')[0]}：不计入数据，继续"
                               f"（连续 {void_streak} 发）")
                         if void_streak >= cfg["max_void"]:
                             raise Stop(f"连续 {void_streak} 发没打出去：{r.note}")
@@ -364,18 +470,18 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
                     void_streak = 0
                     if r.word == "lost":
                         lost_streak += 1
+                        rec.ensure()          # 救不回就直接 Stop（消息里只有冷启）
                         if lost_streak >= cfg["max_lost"]:
-                            if not revive(board, bdf, cfg):
-                                raise Stop("卡离链且下拉复位叫不回：整机断电 ≥30 s，"
-                                           "上电后重跑同一条命令。")
-                            print("     下拉复位，卡已恢复，接着打")
-                            lost_streak = 0
+                            raise Stop(f"连续 {lost_streak} 发每发都把卡打离链（每次都自愈回来了）："
+                                       "这也不是坐标问题，先查接线与配方")
                     else:
                         lost_streak = 0
             except FuseControllerStop as exc:
+                # judge 之外（战役建立路上）读到毒态：同样是一发 lost + 一轮自愈
                 ledger(Result(coord["vd"], coord["delay"], coord["pw"], coord["pulses"],
                               "lost", "lost", str(exc)))
-                raise
+                board.stop()
+                rec.ensure()
     finally:
         board.stop()
         if revert:
@@ -389,10 +495,10 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
 
 
 def status(board: Board, bdf: str) -> dict:
-    """一眼能看懂的体检：板子对不对、卡在不在、熔丝块读得到吗、窗口开没开。
+    """一次体检：板子版本对不对、卡在不在、熔丝块读得到吗、窗口开没开。
 
-    没绑驱动也没人开 memory decode 的时候 BAR0 就是全 1，所以这里顺手把卡自己的
-    COMMAND.MSE 补上（`fuse wake` 那一下）：否则第一次看永远是"读不到"。
+    没绑驱动也没人开 memory decode 的时候 BAR0 就是全 1，所以这里先把卡自己的
+    COMMAND.MSE 补上（同 `fuse wake`）：否则第一次查看永远是"读不到"。
     """
     st = board.status()
     out = {"build": (st.get("net") or {}).get("build"), "ip": (st.get("net") or {}).get("ip"),

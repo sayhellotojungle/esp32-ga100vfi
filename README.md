@@ -1,8 +1,10 @@
 # esp32-ga100vfi
 
-ESP32-S3 电压毛刺器：给 NVIDIA GA100（CMP 170HX，`10de:20c2`）的熔丝控制器来一发欠压，
-让它在采样控制行时读错，从而打开 **Goldilocks 写窗口**（`DSOV=0`、`CRC=0x55`、PLM 全开）。
-窗口是易失的，所以一切都围绕一件事：**用尽可能少的发数把它打开，打开之后立刻取证。**
+ESP32-S3 电压毛刺器：给 NVIDIA GA100（CMP 170HX，`10de:20c2`）的熔丝控制器施加一次欠压
+脉冲，让它在采样控制行时得到错误值，从而打开 **Goldilocks 写窗口**（`DSOV=0`、`CRC=0x55`、
+PLM 全开）。关掉窗口的操作只有三个：`PEX_RST`、加载 `nvidia` 驱动、热重启；窗口本身不随
+时间失效（实测开窗 40 分钟之后仍可取证、可烧写）。所以目标只有一个：**用最少的发数打开
+窗口。**
 
 上游是 [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi)（RP2350）与
 [kate 的毛刺解锁长文](https://blog.kate.land/posts/using-voltage-glitching-to-unlock-the-a100/)。
@@ -40,10 +42,14 @@ strapping 脚（0/3/45/46）不接这两个信号。引脚定义在 [main/board.
   （既不是 IDLE 也不是 `0xBADFxxxx`）、`FUSEADDR` 落不住，而 `EFP` 已翻到 1、`SBFE` 已回 1：
   宏确实重锁了融合块，只是命令口不再应答。这跟功耗 governor（`cmp_hbm_pm` 卸载、`enable=N`）、
   等待时长（2/8/20 s）、发命令的顺序、整机电源冷启、burst 全都无关；对照是窗口外同一条
-  SENSE 23 ms 回 IDLE。停摆的窗口里 `CMD_PROGRAM` 被受理却静默不烧，**只能冷启重开窗**，
-  重开之后若 `EFP` 已是 1 就直接放行烧（`--no-sense`），别再发 SENSE 去赌。停摆的宏还会
+  SENSE 23 ms 回 IDLE。停摆的窗口里 `CMD_PROGRAM` 被受理却静默不烧，要烧得等冷启重开窗，
+  重开之后若 `EFP` 已是 1 就直接放行烧（`--no-sense`），不要再发 SENSE。停摆的宏还会
   **自己**退化到毒态：实测一次停摆之后没人 burst、没人补写，下一次映射读回来就是
-  `0xBADF510E`。所以停摆之后连"多看一眼"都算风险，收工冷启。
+  `0xBADF510E`。
+- 停摆与毒态在主机这边都记作"这一发没读到"：判决词 `lost`，战役收尾，由板子按住
+  `PEX_RST` 再释放，只读配置空间确认它回到 `10de:20c2`，然后继续搜索（§4、§7 红线 1/13）。
+  毒态在 config 的 device id（`0x2080`）里就看得见，一次 BAR0 都不用开，所以"停火 → 确认"
+  这条链不需要碰任何可能挂死上游的东西。
 - 判决机上厂商那套 64 GiB **不是熔丝烧出来的**：`/usr/local/share/cmpunlocker/constants.yaml`
   里 `profiles.*.geometry_rewrite: true`，几何由打了补丁的 booter 在 GSP 引导期直写
   `fbpa_cfg1(0x9a0204)`/`ltc_lmr(0x100ce0)`/WPR2，权限由 `unlocks.privilege_masks` 开。
@@ -52,12 +58,14 @@ strapping 脚（0/3/45/46）不接这两个信号。引脚定义在 [main/board.
 - **坐标不迁移**：波形是配方（`pulses`/`gap`/`td`/`vr` 固定），`vd`/`delay`/`pw` 是每卡
   待寻的坐标。可迁移的是"在控制行 latch 时刻打一串欠压脉冲"，不可迁移的是你这张卡的
   latch 发生在何时、要多深。
-- 命中是每发独立的小概率事件，进度只有一根指标：`DSOV` 是否从 1 变成 0。
+- 命中是每发独立的小概率事件，进度只有一根指标：`DSOV` 是否从 1 变成 0。正因为独立，
+  "这个坐标打过几发都没反应"不构成"这一带不行"的证据 —— 搜索因此是整带跳（§4）。
 
 ## 3. 部署
 
-板子配网：SoftAP `GA100VFI` / `ga100glitch`，连上后用页面或串口 `@W` 改成自己的网络，
-之后统一用板子的 LAN 地址（串口横幅或 `/api/status` 的 `net.ip`）。
+板子配网：SoftAP `GA100VFI` / `ga100glitch` 连上页面改；或者插上 USB 线，在串口上一步
+到位（`ga100vfi scan --wifi <SSID> <口令>`，不用开页面、不用查地址）。配好之后统一用板子
+的 LAN 地址（串口横幅或 `/api/status` 的 `net.ip`）。
 
 判决机 = 插着目标卡并跑 Linux 的那台机器（只有它能读 BAR0，因此也只有它能判决）。
 
@@ -68,69 +76,115 @@ python tools/deploy.py
 ```
 
 ```sh
-sudo pip install -e ~/ga100vfi/host      # 判决机上（或直接用 PYTHONPATH=~/ga100vfi/host python -m ga100vfi …）
+sh ~/ga100vfi/host/install.sh        # 判决机上：查 Python 版本、装 pyserial、在 PATH 上放 ga100vfi
+sudo -E ga100vfi scan                # 扫串口 + 认本机那张卡：板子的 ip 与卡的 BDF 都由机器自己报
 ```
+
+`install.sh` 不 pip install，而是写一个 `/usr/local/bin/ga100vfi` 包装脚本指向那份
+`host/`：读 BAR0 必须 root，而 `sudo` 看不见 `--user` 装的 site-packages。之后所有子命令
+的地址有两个出处：`--board`/`--bdf`（或环境变量 `BOARD`/`BDF`）优先，都没有就用 `scan`
+写在 `~/ga100vfi/config.json` 里的那份。想 source 一份环境变量也行：`scan --env`。
 
 ## 4. 开跑
 
-`BOARD` 与 `BDF` 可以从环境取，也可以显式给参数。把它们放进 `~/ga100vfi/env.sh`，
-每次 `source` 一次就不用再敲地址：
-
 ```sh
-export BOARD=http://<设备IP>
-export BDF=$(lspci -Dnn -d 10de: | awk '/20c2/{print $1}')   # 只要那个 3D controller
-
-python3 -m ga100vfi status                        # 板子版本/速率/战役 + 卡 + 窗口判据
-python3 -m ga100vfi search                        # 自动搜坐标，直到窗口打开
-python3 -m ga100vfi search --min-v 366 --max-v 384 --min-delay 40 --max-delay 120
-python3 -m ga100vfi shot --vd 375 --delay 64       # 指定坐标打一发
-python3 -m ga100vfi shot --vd 375 --delay 64 --shots 20   # 同坐标连发：一次闸门、一次战役、一份 tsv
+sudo -E ga100vfi status                     # 板子版本/速率/战役 + 卡 + 窗口判据
+sudo -E ga100vfi search                     # 整带均匀散布，直到窗口打开
+sudo -E ga100vfi shot --vd 375 --delay 64   # 指定坐标打一发
+sudo -E ga100vfi shot --vd 375 --delay 64 --shots 20   # 同坐标连发：一次闸门、一次战役、一份 tsv
 ```
 
-`search` 的带（`--min-v/--max-v/--min-delay/--max-delay/--pw/--min-pw/--max-pw/--pulses/--max-shots`）
-默认就是 `policy.LIMITS`，即上游那套配方与带；带填反了、给了负相位、`--pulses` 超过 16，都在
-第一发发出去之前就停手（`[停] …`，退出码 2），不会走到板子回 400。`shot --vd` 落在默认带
-之外只提醒不拦（那是你故意越界），`--delay` 为负直接停。
+`search` 的默认参数就是这条推荐命令，原样反复用即可：
 
-`status` 是这些查询里唯一会碰一下卡的：卡没绑驱动时没人给它开 memory decode，BAR0 就
-永远读回全 1，所以它会先把卡自己的 `COMMAND.MSE` 置上（就是 `fuse wake` 那一下，不碰
-上游桥）再读窗口判据。`mem_decode: 已开` 且 `window.checks` 里 `DSOV=1`、`CRC=0x55`
-是"卡活着、窗口还没开"的正常起点。
+```sh
+ga100vfi search --pulses 3 --pw 198 --min-v 280 --max-v 380 \
+                --min-delay 10 --max-delay 480 --max-shots 1000
+```
 
-节奏：连发同一坐标时实测约 **1.1 s 一发**（`shots.tsv` 相邻时间戳相减）。整段连发只有一次
-`op=start`（`max=N`）：板子自己走第 2..N 发，判决仍逐发交回，省的只是战役建立与 HTTP 往返。
-静默只留一段 —— 板子打完自己等 `settle_ms`（250 ms，固件下限）再报"待判决"，主机随后只确认
-配置空间应答就读判据，不再二次盲睡。每发的 `t(await=… link=… read=… post=… total=…)` 是毫秒
-分段：`await` 等板子给出判决窗口（含 `settle_ms`），`link` 等卡回到 PCIe 并补 memory decode，
-`read` 开 BAR0 读判据，`post` 交回判决，`total` 之外才是主机自己的开销。哪一段大就压哪一段，
-别凭猜。想更慢：`--settle-ms`、`--first-read`；`poll_s` 在 `policy.PACING` 里。压静默之前先
-想清楚它等的是卡的启动窗，不是礼貌时间。
+### 为什么是整带均匀散布，不是边界探索
 
-一条命令 = 一个电源周期：它自己跑完发前闸门（固件版本、I²C 速率、等卡回 PCIe、毒态、
-网格几何），逐发判决并落账，命中即停。断电上电之后**还是同一条命令**，状态在
-`~/ga100vfi/state/search.json`（只有"发出去的坐标 + 读回来的结局"这一份历史）。
+命中是每发独立的小概率事件。一个坐标打了 20 发全是 `under`，只说明这 20 发没有命中，不说明
+相邻坐标不行。边界探索要先在 `under`/`over`/`warm`/`crc_fail` 里挑一个能收窄的方向，再花十几发
+确认，这些发数花在一条不承载信息的轴上；带是已知的全部先验。所以默认策略
+（`policy.LIMITS["strategy"]="scatter"`）在带内独立均匀地抽 (PMBus 码, 相位)：脉宽固定在配方值
+（`--pw` 给多少就是多少，放宽要显式给 `--min-pw/--max-pw`），判决词只写台账与历史，不收窄带。
+带内收窄的规划器保留，`--strategy adaptive` 才使用；`dry --shots 20` 先列出它会打的坐标（不发）。
 
-收尾默认 `keep=1`：战役停了但 VRM 仍由板子驱动，窗口留着让你取证。加 `--revert` 才把
-VRM 交回 PWM-VID —— 那一下实测会关掉窗口，只在确定不再需要它时用。
+### 高效率开窗
 
-WiFi 还没配好（新用户最容易卡在这一步）就把 `--board` 换成 `--port`：开火、待判决、
+开窗的时间成本 = 每发固定开销 × 需要的发数。下表是每一项的做法与依据：
+
+| 做法 | 原因 |
+|---|---|
+| 带取全（`--min-v 280 --max-v 380 --min-delay 10 --max-delay 480`），发数预算给足（`--max-shots 1000`） | 单发命中概率由坐标与配方决定，收窄带不会提高它，只会让预算花在重复探测上 |
+| 脉宽固定（`--pw 198`），不把脉宽放进搜索 | 脉宽是配方参数；多一条轴就多付一倍发数 |
+| 同坐标连发用 `shot --shots N`（一次 `op=start`，`max=N`） | 板子自己走第 2..N 发，省掉每发一次战役建立与两次 HTTP 往返；实测约 **1.1 s 一发**（`shots.tsv` 相邻时间戳相减） |
+| 静默只留板载 `settle_ms`（250 ms，固件下限）那一段，主机不二次盲睡 | 判决前只确认配置空间应答；每发 `t(...)` 分段可核对，哪一段最长就缩短哪一段（`--settle-ms`、`--first-read`） |
+| 判决只读 BAR0 五个寄存器与配置空间，不加载驱动、不 `rescan` | 写 `Retrain`+`rescan` 实测无效，且两次使判决机整机挂死（红线 11） |
+| 判到 `hit`/`goldilocks` 立即停止开火，只读取证 | 补发一次就会把这次开窗的来源换掉（红线 4） |
+| 毒态、停摆、短暂离链不中断，恢复期只读配置空间 | 一次 BAR0 读就可能使上游挂死；整机复位要付的时间远大于一次 `lost`（红线 1、13） |
+| 收尾不加 `--revert` | 把 VRM 交回 PWM-VID 实测会关闭窗口，之后取证与烧写得重新开窗 |
+| 一条命令跑完一个电源周期，历史写在 `state/search.json` | 断电上电后重跑同一条命令即续上，已花的发数不重付 |
+| 先用 `scan` 与 `status` 确认地址、固件版本、`DSOV=1`、`CRC=0x55` 再开第一发 | 配置不符时闸门一发不发就退出，先把配置对齐省掉整批废发 |
+| WiFi 未配好或网络不稳时用 `--port` 串口通道 | 少两次 HTTP 往返，判决循环不受网络影响 |
+
+带填反了、给了负相位、`--pulses` 超过 16、策略名不认识，都在第一发发出之前停止（`[停] …`，
+退出码 2），不会走到板子回 400。`shot --vd` 落在默认带之外只提示不拦（显式越界），
+`--delay` 为负直接停。
+
+`status` 是这些查询里唯一会访问卡的：卡未绑驱动时没人给它开 memory decode，BAR0 读回全 1，
+所以它先把卡自己的 `COMMAND.MSE` 置上（同 `fuse wake`，不碰上游桥）再读窗口判据。
+`mem_decode: 已开` 且 `window.checks` 里 `DSOV=1`、`CRC=0x55` 是"卡正常、窗口未开"的起点。
+
+每发的 `t(await=… link=… read=… post=… total=…)` 是毫秒分段：`await` 等板子给出判决窗口
+（含 `settle_ms`），`link` 等卡回到 PCIe 并补 memory decode，`read` 开 BAR0 读判据，`post`
+交回判决，`total` 之外才是主机自己的开销。`link` 等的是卡的启动窗，是物理时间；要压节奏先
+看台账里这几段的分布，再动 `--settle-ms`、`--first-read`（`poll_s` 在 `policy.PACING` 里）。
+
+**退出条件只有四种**：发数预算（`--max-shots`）用完、判到 `hit`/`goldilocks`、判决机累计
+`--dead-s` 读不回设备、连续 `max_lost` 发每发都需要自愈才恢复。其余形态一律记入台账并继续：
+
+| 形态 | 主机做什么 |
+|---|---|
+| `void`（这一发没打出去，`pwd=0`）| 不计入数据并继续；连续 3 发（`max_void`）按硬件问题处理 |
+| `over`（DSOV=0、CRC 不干净）| 记入台账并继续；不补发确认（红线 4）|
+| `lost`（卡离链 / config 不答 / `FUSECTRL=0xBADFxxxx` / 窗口内停摆 `0x00000000`）| 停火 → 交判决 → 由板子拉 `PEX_RST`（2 s，两轮之后 5 s）→ 只读配置空间确认 → 恢复后继续 |
+| 上一轮战役未收尾 | 闸门先发 `op=stop`，收尾之后再开新战役 |
+| 固件版本不符 / I²C 速率降级 | 一发都不发就停（配置不符时发数没有意义）：`--expect-fw any`/`--expect-baud 0` 放行 |
+| 判决机累计 `--dead-s`（默认 180 s）读不回设备 | 退出，退出码 3；提示只有一条：整机断电 ≥30 s 之后重跑同一条命令 |
+| 连续 8 发（`max_lost`）每发都判 `lost` | 退出，退出码 3：每发之间自愈都成功，但连续 8 发没有判据，说明这片坐标或接线有问题，不是坐标没搜到 |
+
+自愈的判据是"能否读回设备"，不是"是否出现过毒态"：每次恢复成功，预算重新计时。因此一次
+跑 200 发、每发都短暂离链并被恢复，得到的是 200 发数据，不是 200 次事故。需要一份不自愈的
+对照时用 `--no-recover`。
+
+一条命令 = 一个电源周期：它自己执行发前闸门（固件版本、I²C 速率、结束未收尾的战役、等卡
+回 PCIe、网格几何），逐发判决并写入台账，命中即停。断电上电之后**仍是同一条命令**，状态在
+`~/ga100vfi/state/search.json`（只有"已发出的坐标 + 读回的结局"这一份历史）。
+
+收尾默认 `keep=1`：战役停止但 VRM 仍由板子驱动，窗口保留供取证。加 `--revert` 才把
+VRM 交回 PWM-VID；这一步实测会关闭窗口，只在确定不再需要窗口时使用。
+
+WiFi 还没配好就把 `--board` 换成 `--port`（`scan` 会把它记进 config.json）：开火、待判决、
 交判决、心跳、`PEX_RST` 全走 UART0，动作与 HTTP 完全一致，只要多一个 pyserial
-（`sudo pip install -e "~/ga100vfi/host[serial]"`）：
+（`install.sh` 安装的依赖就是它）：
 
 ```sh
 python3 -m ga100vfi status --port /dev/ttyACM0
-python3 -m ga100vfi search --port /dev/ttyACM0 --echo    # 把板子说的不是回话的话转到 stderr
+python3 -m ga100vfi search --port /dev/ttyACM0 --echo    # 把板子的非回话输出转到 stderr
 ```
 
 一条串口只能有一个读者：判决循环占着它的时候别再开串口终端，也别同时跑两个判决进程。
 OTA 只在 HTTP 上做（`flash` 子命令）。
 
-剩下的子命令都不开火，只在需要时查一眼或记账：
+剩下的子命令都不开火，只在需要时查询或记入台账：
 
 ```sh
+python3 -m ga100vfi scan                        # 找板子与卡，写 ~/ga100vfi/config.json
+python3 -m ga100vfi scan --wifi <SSID> <口令>    # 在串口上配置网络
 python3 -m ga100vfi dry --shots 10        # 规划器接下来会打哪些坐标（不发）
 python3 -m ga100vfi verify                # 只读一次窗口判据
-python3 -m ga100vfi stop                  # 收掉挂着的战役：上一发被打断在判决之前时
+python3 -m ga100vfi stop                  # 结束板上未收尾的那一轮战役
 python3 -m ga100vfi reset                 # 板子按 PEX_RST 2 s 并回读窗口：卡离链/读全 1 时
 python3 -m ga100vfi unfreeze "已烧写"      # 认账：命中已处理，允许继续搜同一份历史
 python3 -m ga100vfi import <旧运行目录>    # 把老发数变成先验，不重付预算
@@ -140,13 +194,14 @@ python3 -m ga100vfi flash --img <bin>     # OTA 升级板子并回读 build
 每发的证据落在 `~/ga100vfi/logs/<时间戳>-{search,shot}/shots.tsv`：
 `时刻(毫秒) vd delay pw p 判据寄存器 t(分段毫秒) -> 判决词  备注`。判决词：`under` 没打够、
 `over` 打过头、`hit` 进了窗口但 CRC 不干净、`goldilocks` 五检全过（=窗口开了）、
-`warm`/`crc_fail` 读数说不清、`lost` 没读回来、`void` 根本没打出去。算每发间隔：
-`awk` 减相邻时刻，扣掉 `total` 就是主机自己占的。
+`warm`/`crc_fail` 读数无法判定、`lost` 没读回来（备注写明原因）、`void` 根本没打
+出去。算每发间隔：`awk` 减相邻时刻，扣掉 `total` 就是主机自己占的。
 
 ## 5. 命中之后（只读取证 → 计划 → 烧写）
 
-判到 `goldilocks`/`hit` 的那条命令会把下面这几条连同 BDF 与证据目录一起打出来 —— 窗口易失，
-不必翻手册。手动版：
+判到 `goldilocks`/`hit` 的那条命令会把下面这几条连同 BDF 与证据目录一起打出来，不必查手册。
+关闭窗口只有三种操作：`PEX_RST`、加载驱动、热重启；窗口没有时间限制（实测开窗 40 分钟之后
+仍可取证与烧写），所以计划与交叉验证可以在开窗之后做。手动版：
 
 ```sh
 python3 -m ga100vfi window -o ~/ga100vfi/logs/w1        # 窗口五检 + 影子快照（只读）
@@ -157,19 +212,19 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 ```
 
 `fuse capture` 读**一遍**全表（512 行）再抽样复核（默认 32 行，`--reverify`；0 关掉）。读两遍
-不会更可信，只会把窗口多暴露一倍时间；真怀疑 `CMD_READ` 的时候 `--twice` 再走第二遍全表。
+不会更可信，只是多花一遍时间；真怀疑 `CMD_READ` 的时候 `--twice` 再走第二遍全表。
 `CMD_SENSE` 由 capture 自己发，而且发两次：**读表前**一次（把 `ENABLE_FUSE_PROGRAM` 唤回融合值
 1 —— 没 SENSE 就读出来的表和 `burn` 那一刻看到的不是一回事），**收尾**一次并复判 `DSOV/CRC`：
 窗口是不是被这遍取证弄丢的，当场报，不用等 `burn` 才发现。任何一项不过（读数不一致、收尾窗口
-已关、EFP 不为 1）快照都不落盘 —— 这份表是烧写的依据，不可信就别拿它当依据。
+已关、EFP 不为 1）快照都不落盘：这份表是烧写的依据，不可信时不得作为依据。
 
 计划由 ffcalc 生成（`ffcalc gen` → `sim` 必须 `SIMULATION OK` → `verify` 必须
 `belongs to card`），再过本仓库的 `crosscheck`。两套实现互相对账，不许只信一套。
 冷启动之后用 `fuse diffrows` 与 `fuse status` 验收：差异恰好是计划内的行、`CRC=0x55`、
 `DSOV` 回 1、`SBFE` 回 1。
 
-窗口是易失的：`PEX_RST`、加载 `nvidia` 驱动、热重启都会关掉它。所以计划、脚本、
-交叉验证在开窗之前全部就绪；判到命中**不再补发**。
+`PEX_RST`、加载 `nvidia` 驱动、热重启会关掉窗口，所以计划与交叉验证在开窗之前就备好；
+判到命中**不再补发**（那一发是窗口唯一的来源，补发等于把它换掉）。
 
 ## 6. 判据与寄存器（BAR0，实机确认值）
 
@@ -195,8 +250,8 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 |---|---|---|
 | `0xE0040000` | idle | 放行 |
 | `0xFFFFFFFF` | unreachable | 判 `lost`，卡不在总线上，停火不补发 |
-| `0xBADFxxxx` | poisoned | 停手，禁止再读 BAR0 |
-| 其他（实测见过 `0x00000000`） | 窗口内 = 宏的命令口死了（`FUSEADDR` 同时落不住；`EFP` 可能已经是 1）；窗口外 = unknown | 停手。窗口内不要试热复位：实测"停摆之后热复位/再打一发"跟着就是端点离链，直接冷启（下电或重启走 POST） |
+| `0xBADFxxxx` | poisoned | 停止读 BAR0；恢复由自愈处理（§4 的表）|
+| 其他（实测见过 `0x00000000`） | 窗口内 = 宏的命令口死了（`FUSEADDR` 同时落不住；`EFP` 可能已经是 1）；窗口外 = unknown | 同样判 `lost`：这一发没读到，停火请复位。窗口内别试热复位再打一发：实测"停摆之后热复位/再打一发"跟着就是端点离链；要烧这一窗口的东西得等冷启重开（`--no-sense`） |
 
 `VOUT_COMMAND` 的 LSB 是 6.25 mV：`372/374/376` 是同一个 PMBus 码 60。搜索按码走，
 台账里的坐标也先对齐到码 —— 默认的 280..380 mV 之间只有 16 个可分辨坐标。
@@ -204,47 +259,54 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 ## 7. 安全红线
 
 1. `FUSECTRL=0xBADFxxxx` 之后不再读 BAR0：继续读会挂死 PCIe 上游、整机复位。判据链里
-   没有"再读一次确认"。
+   没有"再读一次确认"。恢复期只读配置空间（device id 就够判），所以这条不被自愈打破。
 2. `FUSECTRL` 非 IDLE 不发下一条命令。
-3. 一发 `lost` 即停火，不补发；停火先于交判决。
-4. 判到 `over`/`hit`/`goldilocks` 立即停手只读，不"再打一发确认"。
+3. 一发 `lost` 即停火，不补发；停火先于交判决（判决一交回板子就打下一发，这时卡可能已经
+   不在了）。
+4. 判到 `hit`/`goldilocks` 立即停止开火只读，不补发确认；`over` 只记入台账，继续搜索。
 5. 记录编码、清位规则（`new & ~old == 0`）、目标行空白，三查缺一不烧。
 6. 永不直写 PLM（`0x8200F4/F8/FC`）；用 `WDATA_WR_SECURE=0`。
-7. 驱动加载或 `PEX_RST` 都会终结窗口：计划与交叉验证在开窗前就绪。
+7. 驱动加载或 `PEX_RST` 都会终结窗口：计划与交叉验证在开窗前就绪。窗口本身不限时。
 8. 未解锁的那一发不算数据：固件每发前先解锁（`ensure_unlocked`），被拒时这一发根本打不
-   出去，报 `void`（串口 `z` 或那一发的 `glitch done pwd=…` 里的 `pwd=0` 就是它）。别把
-   `void` 当成"这个坐标不行"：它不进搜索历史，主机当没打过接着发下一发；连着
-   `max_void`（默认 3）发才停手，那时候该查的是接线与上拉，不是坐标。
+   出去，报 `void`（判据是串口 `z` 或那一发的 `glitch done pwd=…` 中的 `pwd=0`）。不要把
+   `void` 当成"这个坐标不行"：它不进搜索历史，主机按未发生处理并发下一发；连着
+   `max_void`（默认 3）发才退出，此时应检查接线与上拉，而不是坐标。
 9. 一次战役只打一个坐标（`ndelays=1`、`batch=0`）：板载那套网格推进要自己判
    `under`/`over`，而判决在主机这边，坐标必须由主机挑。
 10. 首次命中后先单烧 1 条并独立重读复核，再烧其余；已烧行不重写。
 11. 卡离链不许对上游桥写 `Retrain`+`rescan`（实测无效，且两次把判决机整机挂死）。
-12. 恢复顺序：`ga100vfi reset`（板子拉 `PEX_RST` 2 s）→ 重启判决机（POST 拉同一根线）
-    → 整机断电 ≥30 s。
- 13. `CMD_SENSE` 跑不完的窗口不算窗口：里面烧不进去东西，且实测"停摆之后再打一发"紧跟着的
-     就是端点离链。停摆即收工冷启，别拿重复打窗当恢复手段。
+12. 恢复顺序（主机就按这个顺序自己走）：`op=stop` → 板子拉 `PEX_RST`（2 s，两轮之后 5 s）
+    → 重启判决机（POST 拉同一根线）→ 整机断电 ≥30 s。前两步自愈做，后两步它做不了，
+    所以累计 `dead_s` 读不回设备时就停下来告诉你这件事。
+13. `CMD_SENSE` 跑不完的窗口不算窗口：里面烧不进去东西。它按 `lost` 记入台账、由自愈恢复，
+    但别拿重复打窗当恢复手段：要烧这个窗口的东西得冷启重开（`--no-sense`）。
 
 ## 8. 出问题怎么办
 
 | 症状 | 含义 | 处置 |
 |---|---|---|
-| `void`（板子 nack++，phase=retry） | VRM 锁着或无应答，那一发根本没打出去 | 单发不算数据，接着打就是了；**连续 3 发**（`policy.PACING.max_void`）才当硬件问题：查接线/上拉/地址，清故障后仍 `pwd=0` 才断电 |
+| `scan` 说"没找到板子" | USB 线没插 / 没装 pyserial / 板子不在本机 | 插线再 scan；`install.sh` 装 pyserial；知道地址就 `--board http://<IP>` |
+| `scan` 找到板子但 `sta=false` | 板子还没配网 | `ga100vfi scan --wifi <SSID> <口令>`，或连 SoftAP `GA100VFI`/`ga100glitch` 开页面 |
+| `scan` 在本机看不到卡 | 这台机器不是判决机，或没 root（读不动 sysfs 的 config） | 到插着卡的那台机器上跑；`sudo -E ga100vfi scan` |
+| `void`（板子 nack++，phase=retry） | VRM 锁着或无应答，那一发根本没打出去 | 单发不计入数据，继续；**连续 3 发**（`policy.PACING.max_void`）按硬件问题处理：查接线/上拉/地址，清故障后仍 `pwd=0` 才断电 |
 | `baud` 不是 1000000 | 总线降级，配方几何不再可比 | 查上拉、线长、接触；`--expect-baud 0` 只是放行，不修复问题 |
-| 整批 0 判决，卡消失 | 首发把卡打离链 | 先 `ga100vfi status` 看配置空间，再 `ga100vfi reset`；叫不回就断电 ≥30 s |
-| `config` 读全 1 且 `reset` 叫不回，桥 `LnkSta.dll_active=0` | 端点自己关掉 | 只能断电 ≥30 s；这一发就是 `lost`，别再补读 |
-| `0xBADFxxxx` 但设备还在 | 控制器锁死 | `ga100vfi reset --hold 5`；仍不清才重启判决机。毒态在 config 的 device id（`0x2080`）里就看得见，一次 BAR0 都不用开 |
+| 台账里一片 `lost`，备注是"等不到配置空间应答" | 这一发打完了，但卡回到能答 config 比 `restore_grace_s` 慢 —— 它是截止不是睡眠 | 看台账 `t(link=…)` 的分布再放宽 `policy.PACING.restore_grace_s`；每次 lost 的自愈本来就搭一次复位 |
+| 每发都短暂离链并且每次都被恢复 | 配方使卡每次都短暂离链 | 可以继续，这些是数据；**连续 8 发**（`policy.PACING.max_lost`）之后主机退出，此时应检查接线与配方，而不是在同一片坐标里继续加发。需要不自愈的对照用 `--no-recover` |
+| 整批 0 判决，卡消失 | 首发使卡离链，且自愈无法恢复 | `ga100vfi status` 看配置空间，`ga100vfi reset --hold 5`；仍无法恢复就断电 ≥30 s |
+| `config` 读全 1 且 `reset` 无法恢复，桥 `LnkSta.dll_active=0` | 端点自己关闭 | 只能断电 ≥30 s；这一发记 `lost`，不要再补读 |
+| `0xBADFxxxx` 但设备还在 | 控制器锁死 | 搜索期间无需人工介入：这一发按 `lost` 记入台账，主机自行执行 `PEX_RST` 并只读配置空间确认。手动场合 `ga100vfi reset --hold 5` 之后 `verify`；仍不清才重启判决机。毒态在 config 的 device id（`0x2080`）里就看得见，一次 BAR0 都不用开 |
 | 卡回来了但 `BAR0` 全 `0xffffffff` | 复位会把 BAR 寄存器清成 0：内核那份地址还在，设备却不在解码，MMIO 全读回 1。不是卡死 | `ga100vfi reset`（它按完复位会照内核那份地址重写 BAR0 再读）；`ga100vfi fuse wake` 只补 Memory Enable |
 | 板子重启（`board.boot` 涨） | 毛刺看门狗在时间表最后一笔写上咬了，战役状态在板载 RAM 里 | 这一批剩下的发数已蒸发，重跑同一条命令 |
-| 开火被 `HTTP Error 409: Conflict` 挡回 | 上一轮还没收干净：`op=stop` 只是置标志，板子下一拍才收 | 连发里主机自己等到闲下来再开第二轮；仍报 409 就 `ga100vfi stop`，`status` 里 `campaign.running=false` 再重跑 |
+| 开火被 `HTTP Error 409: Conflict` 挡回 | 上一轮尚未收尾：`op=stop` 只置标志，板子下一拍才完成 | 连发里主机自己等到闲下来再开第二轮；仍报 409 就 `ga100vfi stop`，`status` 里 `campaign.running=false` 再重跑 |
 | 每发比预期慢 | 台账 `t()` 分段看：`await` 大 = 等板子（含 `settle_ms`）；`link` 大 = 卡回 PCIe 慢，那是物理时间；`read` 大 = 确认读次数或 BAR0 映射 | 分段看清再压：`--settle-ms 250`、`--confirm-reads 1`、`--first-read 0`；`total` 与相邻时刻之差才是主机自己的 |
-| `lost` 且备注是"等不到配置空间应答" | 这一发打完了，但卡回到能答 config 比 `restore_grace_s` 慢 —— 它是截止不是睡眠，放宽不花稳态时间 | 看台账 `t(link=…)` 的分布再放宽 `policy.PACING.restore_grace_s`；每次 lost 会搭一次 4 s 的 revive，所以宁可放宽截止 |
-| `capture` 报「取证结束时窗口已经不在了」 | 这一遍读表做完之前窗口先关了（期间碰了 `PEX_RST`、加载了驱动，或它本来就在临界） | 快照不落盘，坐标已在台账里：重跑同一条 `shot`/`search` 重新开窗，取证期间别再开火、别再 `--revert`；要再省时间用 `--reverify 0` |
-| 窗口内 `CMD_SENSE` 不回 IDLE，`FUSECTRL` 恒读 `0x00000000`、`FUSEADDR` 落不住，可 `EFP` 却已翻到 1（过一会儿不理会它，会自己变成 `0xBADFxxxx` 毒态） | 宏受理了 SENSE、也把融合块重锁了（`SBFE` 回 1），但 FSM 不再报 IDLE —— 命令口在窗口内死了。卸载 `cmp_hbm_pm`、等 20 s、burst、整机电源冷启、5 种波形配方 × 9 个窗口都不改变它；窗口外同一条 SENSE 23 ms 回 IDLE | 这个窗口烧不进去（`CMD_PROGRAM` 静默不烧），别再原地补打同一坐标：它是这张卡的稳定行为，不是坐标产物。冷启重开窗后走 `--no-sense`（`EFP` 已是 1 就别再发 SENSE）；要换的是环境（另一台机器/卡被完整驱动初始化），不是同一个坐标再加发 |
+| `capture` 报「取证结束时窗口已经不在了」 | 这一遍读表做完之前窗口先关了：期间碰了 `PEX_RST`、加载了驱动，或者上一发本来就停摆 | 快照不落盘，坐标已在台账里：重跑同一条 `shot`/`search` 重新开窗，取证期间别再开火、别再 `--revert` |
+| 窗口内 `CMD_SENSE` 不回 IDLE，`FUSECTRL` 恒读 `0x00000000`、`FUSEADDR` 落不住，可 `EFP` 却已翻到 1（放置不动也会自行退化为 `0xBADFxxxx` 毒态） | 宏受理了 SENSE、也把融合块重锁了（`SBFE` 回 1），但 FSM 不再报 IDLE —— 命令口在窗口内停止响应。卸载 `cmp_hbm_pm`、等 20 s、burst、整机电源冷启、5 种波形配方 × 9 个窗口都不改变它；窗口外同一条 SENSE 23 ms 回 IDLE | 这个窗口烧不进去（`CMD_PROGRAM` 静默不烧），主机按 `lost` 记入台账并继续搜索其他坐标：它是这张卡的稳定行为，不是坐标产物。要烧的时候冷启重开窗走 `--no-sense`（`EFP` 已是 1 就不要再发 SENSE）；要换的是环境（另一台机器/卡被完整驱动初始化），不是同一个坐标再加发 |
 | 想软覆盖 `STATUS_OPT_*` | 「`CTRL_OPT_*` 在数据中心 GA100 上是惰性的」这个结论的条件是**窗口外** `EN_SW_OVERRIDE=0`；窗口内实测 `OPT_FBP_DISABLE(0x820364)` 写得进，`STATUS_OPT_FBP(0x820d38)` 立刻跟着变 | 易失覆盖可以在窗口内伪造几何（冷启即失效），但它救不了 SENSE：把 `STATUS_OPT_FBP` 顶成与 `defective` 一致之后 SENSE 仍然跑不完。持久上限只有 FF 一条路 |
-| 坐标打了 N 发零反应 | 命中是概率事件，零反应不是"该格空"的证据 | 换相位档或换码，别在同一个码上无限加发 |
+| 坐标打了 N 发零反应 | 命中是概率事件，零反应不是"该格空"的证据 | 继续搜：`search` 会在带内换码换相位，不要在同一个码上手动加发 |
 
-参数只有一个出处：`host/ga100vfi/policy.py`（波形配方、搜索边界、每发节奏）。
-命令行上的 `--settle-ms`/`--first-read`/`--confirm-reads` 是显式覆盖，改了就是你在做实验。
+参数只有一个出处：`host/ga100vfi/policy.py`（波形配方、搜索带与策略、每发节奏、自愈预算）。
+命令行上的 `--settle-ms`/`--first-read`/`--confirm-reads`/`--dead-s` 是显式覆盖，改了就是你在
+做实验。
 
 ## 9. 构建与测试
 
@@ -252,8 +314,10 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 
 ```
 main/            固件（唯一维护源）；arduino/ga100vfi/ 是同步副本
-host/ga100vfi/   主机端：policy 规程、board HTTP 与 uart 串口两条通道、flow 主循环、
-                 search 搜索、classify 判决、bar0 读寄存器、burn 烧写
+host/ga100vfi/   主机端：policy 规程、discover 找设备、board HTTP 与 uart 串口两条通道、
+                 flow 主循环与自愈、adaptive 两种坐标策略、search 历史、classify 判决、
+                 bar0 读寄存器、burn 烧写
+host/install.sh  判决机上的安装（Python 版本、pyserial、PATH 上的 ga100vfi）
 docs/images/     接线图
 tools/           deploy.py 部署、gen_webui.py、sync_arduino.py、attach_identity.py
 ```
