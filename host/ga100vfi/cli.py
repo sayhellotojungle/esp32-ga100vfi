@@ -1,15 +1,15 @@
 """命令行入口：一条命令完成部署后要做的事。
 
-    python -m ga100vfi scan                                            # 找板子与卡，写 ~/ga100vfi/config.json
-    python -m ga100vfi search                                          # 整带均匀散布，直到窗口打开
-    python -m ga100vfi shot    --board http://<IP> --bdf <BDF> --vd 372 --delay 64
-    python -m ga100vfi status                                          # 板子 + 卡 + 窗口判据
-    python -m ga100vfi search  --port /dev/ttyACM0                      # 没配 WiFi 走串口
-    python -m ga100vfi window  -o DIR                                   # 命中后取证（只读）
-    python -m ga100vfi fuse    burn snap.json plan.json                 # 烧写（不可逆）
+    ga100vfi scan                                     # 找板子与卡，写 ~/ga100vfi/config.json
+    ga100vfi search                                   # 整带均匀散布，直到窗口打开
+    ga100vfi shot    --board http://<IP> --bdf <BDF> --vd 372 --delay 64
+    ga100vfi status                                   # 板子 + 卡 + 窗口判据
+    ga100vfi search  --port /dev/ttyACM0              # 没配 WiFi 走串口
+    ga100vfi window  -o DIR                           # 命中后取证（只读）
+    ga100vfi fuse    burn snap.json plan.json         # 烧写（不可逆）
 
 地址有两个出处，都不必人工记录：`--board`/`--bdf` 显式给出，否则读环境变量 `BOARD`/`BDF`，
-再否则读 `scan` 写在 `~/ga100vfi/config.json` 里的那份。
+再否则读 `scan` 写在 `~/ga100vfi/config.json` 里的那份。没装包装脚本时用 `python3 -m ga100vfi`。
 """
 from __future__ import annotations
 
@@ -40,9 +40,9 @@ def _board(a):
         from .uart import UartBoard
         return UartBoard(port, echo=_echo if getattr(a, "echo", False) else None)
     if not url:
-        raise SystemExit("要联系毛刺板：`python3 -m ga100vfi scan` 扫一下（它把地址写进 "
-                         f"{discover.config_path()}），或显式 --board http://<设备IP>"
-                         "（环境变量 BOARD），没配 WiFi 就 --port /dev/ttyACM0")
+        raise SystemExit("找不到毛刺板：跑 `ga100vfi scan`（地址写进 "
+                         f"{discover.config_path()}），或显式给 --board http://<设备IP>"
+                         "（环境变量 BOARD）、--port /dev/ttyACM0")
     return Board(url)
 
 
@@ -94,12 +94,12 @@ def cmd_search(a) -> int:
 def cmd_shot(a) -> int:
     vd = search.align_mv(a.vd)
     if vd != a.vd:
-        print(f"vd={a.vd} 不是 PMBus 码的格子：发 vd={vd}（LSB 6.25 mV）")
+        print(f"vd={a.vd} 不在 PMBus 码的格子上：改发 vd={vd}（LSB 6.25 mV）")
     if not 0 <= a.delay <= policy.FW_MAX_TIME_US:
-        raise policy.BadBand(f"delay 必须非负（板子对负相位直接拒），现在 {a.delay} µs")
+        raise policy.BadBand(f"delay 不能为负（板子直接拒），现在 {a.delay} µs")
     if not policy.LIMITS["min_v"] <= vd <= policy.LIMITS["max_v"]:
-        print(f"[注意] vd={vd} 在默认安全带 {policy.LIMITS['min_v']}.."
-              f"{policy.LIMITS['max_v']} mV 之外：这一发的几何没有生存数据背书")
+        print(f"[注意] vd={vd} 超出默认安全带 {policy.LIMITS['min_v']}.."
+              f"{policy.LIMITS['max_v']} mV：这一次的几何没有生存数据背书")
     c = policy.coord(vd, a.delay, pw=a.pw, pulses=a.pulses)
     spent = {"n": 0}
 
@@ -156,8 +156,8 @@ def cmd_scan(a) -> int:
         env = os.path.splitext(path)[0] + ".sh"
         with open(env, "w", encoding="utf-8") as f:
             f.write(discover.env_sh(cfg))
-        print(f"可 source 的一份在 {env}（不 source 也行，子命令自己会读 config.json）")
-    print("下一步：python3 -m ga100vfi status")
+        print(f"可 source 的一份在 {env}（子命令自己会读 config.json，不 source 也行）")
+    print("下一步：ga100vfi status")
     return 0 if cfg.get("bdf") and (cfg.get("board") or cfg.get("port")) else 2
 
 
@@ -187,14 +187,13 @@ def cmd_window(a) -> int:
     with open(os.path.join(a.out, "window.json"), "w", encoding="utf-8") as f:
         json.dump({"verdict": v, "shadow": shadow}, f, indent=2, ensure_ascii=False)
     print(json.dumps(v["checks"], indent=2))
-    print("窗口判据：" + ("全部通过" if v["passed"] else "未全通过（看上面的分项）"))
+    print("窗口判据：" + ("全部通过" if v["passed"] else "未全通过（见上面的分项）"))
     rows = os.path.join(a.out, "rows.txt")
-    print("下一步：熔丝全表取证 —— 一遍 CMD_READ + 抽样复核（CMD_SENSE 由 capture 自己发："
-          "读表前唤回 ENABLE_FUSE_PROGRAM，收尾复判窗口）")
-    print(f"  python -m ga100vfi fuse capture --bdf {a.bdf} -o {rows}")
-    print("之后：计划由 ffcalc gen/sim/verify 出，与 crosscheck 互相对账，再按红线 10 先试烧一条")
-    print(f"  python -m ga100vfi fuse crosscheck --bdf {a.bdf} {rows} <plan.json>")
-    print(f"  python -m ga100vfi fuse burn --bdf {a.bdf} {rows} <plan.json>")
+    print("下一步：熔丝全表取证（一遍 CMD_READ + 抽样复核，CMD_SENSE 由 capture 自己发）")
+    print(f"  ga100vfi fuse capture    --bdf {a.bdf} -o {rows}")
+    print("之后：计划由 ffcalc gen/sim/verify 出，与 crosscheck 对账，再按红线 10 先试烧一条")
+    print(f"  ga100vfi fuse crosscheck --bdf {a.bdf} {rows} <plan.json>")
+    print(f"  ga100vfi fuse burn       --bdf {a.bdf} {rows} <plan.json>")
     return 0 if v["passed"] else 1
 
 
@@ -205,7 +204,7 @@ def cmd_burn_status(a) -> int:
         print(f"STOP: {exc}", file=sys.stderr)
         return 4
     except Bar0Unavailable as exc:
-        print(f"读不到 {a.bdf}：{exc}（卡没绑驱动时先跑 `status` 或 `fuse wake` 给它开 memory decode）",
+        print(f"读不到 {a.bdf}：{exc}（卡没绑驱动时先跑 `status` 或 `fuse wake` 开 memory decode）",
               file=sys.stderr)
         return 2
     print(json.dumps(v, indent=2, ensure_ascii=False))
@@ -234,12 +233,12 @@ def cmd_reset(a) -> int:
     """让板子拉一次 PEX_RST：卡离链或 BAR0 读回全 1 时的第一下，不碰电压、不 rescan。"""
     b = _board(a)
     if (b.campaign_state() or {}).get("running"):
-        print("板上仍有未收尾战役：先执行 `ga100vfi stop`（战役执行期间按复位会改变这一发）",
+        print("板上仍有未收尾战役：先执行 `ga100vfi stop`（战役执行期间按复位会改变这一次）",
               file=sys.stderr)
         return 3
     b.reset(a.hold)
     # 复位会把 BAR 寄存器清成 0：内核的分配还在，设备却不在解码，MMIO 全读回 1。这里按
-    # 内核那份地址重写一遍（开火路径每发都这么做），否则读不到的窗口会被误判成卡死。
+    # 内核那份地址重写一遍（开火路径每次都这么做），否则读不到的窗口会被误判成卡死。
     try:
         back = restore(bdf=a.bdf, wait_s=a.settle, settle_s=0.0)
     except (FileNotFoundError, Bar0Unavailable) as exc:
@@ -252,9 +251,8 @@ def cmd_reset(a) -> int:
         print("卡回来了：" + ("窗口开着" if win.get("passed") else "窗口判据未全过（正常：还没打中）"))
         return 0
     where = "配置空间都不答" if not back else "config 答但 BAR0 仍读回全 1"
-    print(f"还是读不到窗口（{where}）", file=sys.stderr)
-    print("     再按一次 `ga100vfi reset --hold 5`；仍不行按红线走：重启判决机让内核重新枚举"
-          "（POST 拉同一根线），再不行断电 ≥30 s。", file=sys.stderr)
+    print(f"还是读不到窗口（{where}）：再按一次 `ga100vfi reset --hold 5`；仍不行按红线 12 "
+          "重启判决机，最后整机断电 ≥30 s。", file=sys.stderr)
     return 3
 
 
@@ -266,7 +264,7 @@ def cmd_unfreeze(a) -> int:
 
 def cmd_import(a) -> int:
     n = search.import_run(a.run, a.state)
-    print(f"import: 从 {a.run} 导入 {n} 发")
+    print(f"import: 从 {a.run} 导入 {n} 次")
     return 0 if n else 2
 
 
@@ -313,16 +311,16 @@ def _common(p, board=True):
     p.add_argument("--wait-card", type=int, default=policy.PACING["wait_card_s"],
                    help="开火前只等待卡回链的秒数（到点转入自愈）")
     p.add_argument("--settle-ms", type=int, default=policy.PACING["settle_ms"],
-                   help="板子打完一发到要判决之间的静默")
+                   help="板子打完一次到要判决之间的静默")
     p.add_argument("--first-read", type=float, default=policy.PACING["first_read_s"],
-                   help="一发之后到第一次开 BAR0 的秒数（红线：卡还在自己的启动窗里时读熔丝块）")
+                   help="开火后到第一次开 BAR0 的秒数（卡还在自己的启动窗里时别读熔丝块）")
     p.add_argument("--confirm-reads", type=int, default=policy.PACING["confirm_reads"],
                    help="对熔丝块的读数次数：2 = 连读两次一致才盖章")
     p.add_argument("--dead-s", type=float, default=policy.PACING["dead_s"],
-                   help=f"判决机累计读不回设备多少秒即认定无法恢复（默认 {policy.PACING['dead_s']}；"
-                        "每次恢复成功后重新计时）")
+                   help=f"累计读不回设备多少秒算无法恢复（默认 {policy.PACING['dead_s']}，"
+                        "每次恢复成功重新计时）")
     p.add_argument("--no-recover", action="store_true",
-                   help="读不回设备时直接退出，不执行复位恢复（用于对照实验）")
+                   help="读不回设备时直接退出、不自愈（对照实验用）")
     p.add_argument("--out", default="", help="本次运行的证据目录")
     p.add_argument("--revert", action="store_true", help="收尾把 VRM 交回 PWM-VID（会关掉窗口）")
 
@@ -346,34 +344,33 @@ def main(argv=None) -> int:
     s.add_argument("--max-delay", type=int, default=None,
                    help=f"相位带上界 µs（默认 {policy.LIMITS['max_delay']}）")
     s.add_argument("--pw", type=int, default=None,
-                   help=f"脉宽 µs（默认 {policy.RECIPE['pw']}；只给它就是钉住这一档，"
-                        "想让规划器换脉宽得显式给 --min-pw/--max-pw）")
+                   help=f"脉宽 µs（默认 {policy.RECIPE['pw']}：钉住这一档；"
+                        "换脉宽要显式给 --min-pw/--max-pw）")
     s.add_argument("--min-pw", type=int, default=None,
-                   help=f"脉宽下界 µs（默认 {policy.LIMITS['min_pw']}：与上界同值 = 不搜脉宽，"
-                        "展开它才是拿发数换脉宽信息）")
+                   help=f"脉宽下界 µs（默认 {policy.LIMITS['min_pw']}：与上界同值 = 不搜脉宽）")
     s.add_argument("--max-pw", type=int, default=None,
                    help=f"脉宽上界 µs（默认 {policy.LIMITS['max_pw']}）")
     s.add_argument("--pulses", type=int, default=None,
-                   help=f"一发里几个脉冲（默认 {policy.RECIPE['pulses']}，固件允许 1..16）")
+                   help=f"一次触发里几个脉冲（默认 {policy.RECIPE['pulses']}，固件允许 1..16）")
     s.add_argument("--strategy", default=policy.LIMITS["strategy"],
-                   help=f"坐标选择策略（默认 {policy.LIMITS['strategy']}：整带均匀散布，判决词不收窄范围；"
-                        f"{policy.STRATEGIES[1]}：带内收窄，用发数换信息）")
+                   help=f"坐标策略（默认 {policy.LIMITS['strategy']}：整带均匀散布，不收窄带；"
+                        f"{policy.STRATEGIES[1]}：带内收窄，同样的带要多打几次）")
     s.add_argument("--max-shots", type=int, default=policy.LIMITS["cycle_shots"],
-                   help=f"本次（一个电源周期）最多打几发（默认 {policy.LIMITS['cycle_shots']}）")
+                   help=f"本次（一个电源周期）最多打几次（默认 {policy.LIMITS['cycle_shots']}）")
     _common(s)
     s.set_defaults(fn=cmd_search)
 
     h = sub.add_parser("shot", help="指定坐标开火（可重复同一坐标）")
     h.add_argument("--vd", type=int, default=policy.V_DEFAULT,
-                   help=f"这一发的欠压深度 mV（默认 {policy.V_DEFAULT}；不是码的格子会就近对齐）")
+                   help=f"这一次的欠压深度 mV（默认 {policy.V_DEFAULT}；不是码的格子会就近对齐）")
     h.add_argument("--delay", type=int, default=policy.LIMITS["seed_delay"],
                    help=f"脉冲串相对 PEX_RST 释放沿的相位 µs（默认 {policy.LIMITS['seed_delay']}）")
     h.add_argument("--pw", type=int, default=policy.RECIPE["pw"],
                    help=f"单个脉冲的宽度 µs（默认按配方 {policy.RECIPE['pw']}）")
     h.add_argument("--pulses", type=int, default=policy.RECIPE["pulses"],
-                   help=f"一发里几个脉冲（默认 {policy.RECIPE['pulses']}，固件允许 1..16）")
+                   help=f"一次触发里几个脉冲（默认 {policy.RECIPE['pulses']}，固件允许 1..16）")
     h.add_argument("--shots", type=int, default=1,
-                   help="同一坐标连发几发（一次战役；命中/over 提前收手，void 换一轮重打）")
+                   help="同一坐标连打几次（一次战役；命中/over 提前收手，void 换一轮重打）")
     _common(h)
     h.set_defaults(fn=cmd_shot)
 
@@ -392,7 +389,7 @@ def main(argv=None) -> int:
     bs.add_argument("--bdf", default="")
     bs.set_defaults(fn=cmd_burn_status)
 
-    d = sub.add_parser("dry", help="不开火：列出接下来 N 发的坐标")
+    d = sub.add_parser("dry", help="不开火：列出接下来 N 次的坐标")
     d.add_argument("--state", default=os.path.join(
         os.environ.get("GA_BASE", os.path.expanduser("~/ga100vfi")), "state", "search.json"))
     d.add_argument("--shots", type=int, default=20)
@@ -462,9 +459,8 @@ def main(argv=None) -> int:
         print(f"[停] {exc}", file=sys.stderr)
         return 2
     except BoardError as exc:
-        print(f"[停] {exc}\n     板子没答上：ping 一下、看页面还在不在；不知道地址就 "
-              "`python3 -m ga100vfi scan`；台账已写到这里，重跑同一条命令即接着做",
-              file=sys.stderr)
+        print(f"[停] {exc}\n     板子没答：ping 一下、看页面还在不在；不知道地址就 `ga100vfi scan`。"
+              "台账已落盘，重跑同一条命令即续。", file=sys.stderr)
         return 3
 
 

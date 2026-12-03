@@ -182,7 +182,7 @@ class Channel(unittest.TestCase):
         self.assertEqual(console.verdicts, ["9 1 under"])
         self.assertFalse(b.verdict(9, 1, "under"))
 
-    def test_a_heartbeat_frame_fits_the_boards_budget(self):
+    def test_a_heartbeat_frame_fits_the_frame_size_limit(self):
         b, wire, _ = board()
         self.assertTrue(b.heartbeat({"state": "waiting", "phase": "wait_host", "note": "好"}))
         frame = wire.received[-1]

@@ -84,7 +84,7 @@ class Board:
         return "campaign started"
 
     def verdict(self, session, attempt, word):
-        """判决收下之后，板子自己走这一轮的下一发，直到 max。
+        """判决收下之后，板子自己走这一轮的下一次，直到 max。
 
         已经 `op=stop` 的那一轮把后来的判决当 stale（固件 campaign_submit_verdict 里
         stop_requested 那条分支）：红线 3 要能被测出来，替身就得照这条规矩说话。
@@ -125,7 +125,7 @@ class Board:
 
 
 class Drops(Board):
-    """判决交完就掉链的板子：连发中途卡离链的那一种。"""
+    """判决交完就掉链的板子：连打中途卡离链的那一种。"""
 
     def verdict(self, session, attempt, word):
         ok = super().verdict(session, attempt, word)
@@ -135,7 +135,7 @@ class Drops(Board):
 
 
 class OnceEmpty(Board):
-    """第一发被 VRM 挡回来、之后正常：void 不该算在坐标头上。"""
+    """第一次被 VRM 挡回来、之后正常：void 不该算在坐标头上。"""
 
     def start(self, params):
         reply = super().start(params)
@@ -188,7 +188,7 @@ class Gates(unittest.TestCase):
         self.assertIn("1000000", str(cm.exception))
 
     def test_a_shot_left_awaiting_a_verdict_is_stopped_not_fatal(self):
-        """上一发被打断在判决之前：未收尾的战役由闸门自己收，不要求先手动 stop。"""
+        """上一次被打断在判决之前：未收尾的战役由闸门自己收，不要求先手动 stop。"""
         b = Board()
         b.status_json["campaign"].update(running=True, awaiting_verdict=True,
                                         phase="wait_host")
@@ -295,7 +295,7 @@ class Loop(unittest.TestCase):
         self.assertIn(os.path.join(self.out, "window"), text)   # 目录都给全，抄了就能跑
 
     def test_a_poison_is_ledgered_and_the_search_keeps_going(self):
-        """毒态 = 这一发没读到：记入台账、停火、按复位恢复，然后继续搜索。"""
+        """毒态 = 这一次没读到：记入台账、停火、按复位恢复，然后继续搜索。"""
         b = Board()
         coords = iter([coord(), coord(), coord()])
         with bench(ids=[(0x10DE, HEALTHY), (0x10DE, 0x2080), (0x10DE, HEALTHY)]), \
@@ -311,8 +311,8 @@ class Loop(unittest.TestCase):
         with open(os.path.join(self.out, "shots.tsv"), encoding="utf-8") as f:
             self.assertEqual(len(f.read().splitlines()), 3)
 
-    def test_the_budget_is_unreachable_time_not_a_number_of_accidents(self):
-        """`dead_s` 算的是读不回设备的时长：预算用完就退出，那一发照样进台账。"""
+    def test_self_healing_is_time_limited_not_a_count_of_accidents(self):
+        """`dead_s` 算的是读不回设备的时长：累计到点就退出，那一次照样进台账。"""
         b = Board()
         coords = iter([coord(), coord()])
         with bench(ids=[(0x10DE, HEALTHY), (0x10DE, 0x2080)]), \
@@ -327,7 +327,7 @@ class Loop(unittest.TestCase):
             self.assertEqual(len(f.read().splitlines()), 2)
 
     def test_the_fire_is_stopped_before_the_verdict_is_posted(self):
-        """红线 3：停火先于交判决。否则判决一交回，板子立刻朝一只已经离链的卡再打一发。"""
+        """红线 3：停火先于交判决。否则判决一交回，板子立刻朝一只已经离链的卡再打一次。"""
         b = Board()
         with bench(b.bus), patch.object(flow, "read_state",
                                         side_effect=Bar0Unavailable("等不到配置空间应答")):
@@ -335,7 +335,7 @@ class Loop(unittest.TestCase):
         self.assertEqual(b.events, ["start", "stop", "verdict"])
 
     def test_a_card_that_will_not_come_back_ends_the_run_with_a_cold_boot(self):
-        """闸门时活着、打完第一发就再也读不回：一发行进台账，然后是要断电，不是换坐标。"""
+        """闸门时活着、打完第一次就再也读不回：这一次行进台账，然后是要断电，不是换坐标。"""
         b = Board(asks_for_verdict=False)
         coords = iter([coord(), coord()])
         with bench(b.bus, ids=[(0x10DE, HEALTHY), None]), \
@@ -392,7 +392,7 @@ class Burst(unittest.TestCase):
             self.assertEqual(len(f.read().splitlines()), 3)
 
     def test_every_shot_is_ledgered_with_timed_segments(self):
-        """每发把时间拆四段记进台账：等窗口、等回链、读判据、交判决（总时长含其余）。"""
+        """每次把时间拆四段记进台账：等窗口、等回链、读判据、交判决（总时长含其余）。"""
         b = Board()
         with bench(verdicts=(UNDER, UNDER)):
             res = flow.run(b, "0000:01:00.0", iter([flow.Burst(coord(), 2)]).__next__,
@@ -407,7 +407,7 @@ class Burst(unittest.TestCase):
             self.assertIn("t(await=", f.read())
 
     def test_a_shot_that_never_fired_is_timed_without_judging_segments(self):
-        """没打出去的那一发没有 link/read 可言，但 await/total 照记，行不许拼歪。"""
+        """没打出去的那一次没有 link/read 可言，但 await/total 照记，行不许拼歪。"""
         b = Board(empty_shot=True)
         with bench(), self.assertRaises(flow.Stop):
             flow.run(b, "0000:01:00.0", lambda: coord(), 9, CFG, self.out, pf())
@@ -472,7 +472,7 @@ class Burst(unittest.TestCase):
             res = flow.run(b, "0000:01:00.0", nxt, 3, CFG, self.out, pf(),
                            on_result=lambda r: spent.update(n=spent["n"] + 1))
         self.assertEqual([r.word for r in res], ["lost"] * 3)
-        # 每一发都是：开一轮 → 先停火 → 再交判决（板子这时已把判决当 stale）→ 退出前再补一次 stop
+        # 每一次都是：开一轮 → 先停火 → 再交判决（板子这时已把判决当 stale）→ 退出前再补一次 stop
         self.assertEqual(b.events, ["start", "stop", "verdict"] * 3 + ["stop"])
 
 
@@ -495,7 +495,7 @@ class Burst(unittest.TestCase):
         b = Board(empty_shot=True)
         with bench(), self.assertRaises(flow.Stop) as cm:
             flow.run(b, "0000:01:00.0", lambda: coord(), 9, CFG, self.out, pf())
-        self.assertIn("连续 3 发没打出去", str(cm.exception))
+        self.assertIn("连续 3 次没打出去", str(cm.exception))
         self.assertEqual(len(b.starts), 3)
         self.assertEqual(b.verdicts, [])
 

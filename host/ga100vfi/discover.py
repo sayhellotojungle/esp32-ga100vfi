@@ -196,19 +196,19 @@ def report(found: dict) -> str:
             continue
         build, ip = b["build"] or "?", b["ip"]
         where = f"串口 {b['port']}" if b.get("port") else b.get("url", "")
-        net = ("没配网（SoftAP GA100VFI / ga100glitch；`scan --wifi <SSID> <口令>` 可以"
-               "直接在串口上配好）" if not b["sta"] else
+        net = ("没配网：连 SoftAP GA100VFI / ga100glitch 开页面，或 `scan --wifi <SSID> <口令>`"
+               " 直接在串口上配好" if not b["sta"] else
                f"{ip} rssi={b['rssi']}" +
                ("，HTTP 通" if (b.get("http") or {}).get("error") is None else
                 f"，但 HTTP 不通：{b['http']['error']}" if b.get("http") else ""))
         lines.append(f"  板子 {where}：build {build}，I2C {b['baud']} Hz，"
                      f"战役 {b['phase'] or '-'}，{net}")
     if not found.get("boards"):
-        lines.append("  没找到板子：插上 USB 线再试（`scan` 会扫全部串口），或者显式给"
+        lines.append("  没找到板子：插上 USB 线再 scan（它扫全部串口），或显式给"
                      " --board http://<设备IP> / --port /dev/ttyACM0")
     if not found.get("cards"):
         lines.append("  本机 sysfs 里没有 NVIDIA 设备：判决机必须是插着目标卡的那台 Linux 机器"
-                     "（读 BAR0 要在它上面做；没 root 时读不到 config，用 sudo 再 scan 一次）")
+                     "（读 BAR0 要在它上面做）；没 root 读不到 config，用 sudo 再 scan 一次")
     for c in found.get("cards", []):
         if not found.get("card") or c is not found["card"]:
             continue

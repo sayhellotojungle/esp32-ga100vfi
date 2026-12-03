@@ -1,7 +1,7 @@
 """坐标规划器：给下一个 (vd, delay, pw)。两种策略，`make_planner()` 按带里的 strategy 选。
 
 `Scatter`（默认）：整个带均匀散布，判决词只累计统计、不收窄范围。
-`Planner`：带内收窄（种子相 → 粗扫 → 夹逼 → 簇），把判决词当唯一反馈；发数换信息。
+`Planner`：带内收窄（种子相 → 粗扫 → 夹逼 → 簇），把判决词当唯一反馈。
 """
 from __future__ import annotations
 
@@ -687,10 +687,10 @@ class Planner:
 class Scatter:
     """整带均匀散布：判决词只记入台账，不用来收窄搜索范围。
 
-    命中是每发独立的小概率事件：一个坐标打了 20 发全是 `under`，也不构成"这一带不行"的
-    证据，所以带内收窄（边界探索、夹逼）会把发数花在一条不承载信息的轴上。这里每一发
+    命中是逐次独立的小概率事件：一个坐标打了 20 次全是 `under`，也不构成"这一带不行"的
+    证据，所以带内收窄（边界探索、夹逼）取样的是一条不承载信息的轴。这里每一次
     独立地抽 (PMBus 码, 相位)，脉宽在脉宽带里轮转（带收成一条线时就是定值），唯一要避免
-    的是连着两发打同一格。带是全部的先验，`record()` 只累计统计。
+    的是连着两次打同一格。带是全部的先验，`record()` 只累计统计。
     """
 
     def __init__(self, min_mv: int, max_mv: int,
@@ -719,7 +719,7 @@ class Scatter:
 
     def next_shot(self) -> Shot:
         s = Shot(0, 0, 0)
-        for _ in range(12):            # 同一格连打两发不增加信息
+        for _ in range(12):            # 同一格连打两次不增加信息
             s = Shot(code_to_mv(self.rng.choice(self.codes)),
                      self.rng.choice(self.delays), self.rng.choice(self.pws))
             if s != self.last:

@@ -291,7 +291,7 @@ static void finish_locked(const char *phase, bool success)
     }
 }
 
-static int point_budget_locked(void)
+static int point_visit_limit_locked(void)
 {
     if (s_cfg.max_attempts > 0)
         return s_cfg.max_attempts / s_cfg.ndelays +
@@ -309,8 +309,8 @@ static void next_locked(void)
         finish_locked("limit", false);
         return;
     }
-    int budget = point_budget_locked();
-    if (budget && s_points[s_point].visit_tries >= budget) {
+    int visit_limit = point_visit_limit_locked();
+    if (visit_limit && s_points[s_point].visit_tries >= visit_limit) {
         s_points[s_point].visit_tries = 0;
         s_point++;
         if (s_point == s_cfg.ndelays) {

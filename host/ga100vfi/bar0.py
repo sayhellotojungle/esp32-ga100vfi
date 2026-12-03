@@ -77,9 +77,9 @@ def card_answers_config(bdf: str = DEFAULT_BDF) -> tuple:
     if ven == 0x10DE and dev != HEALTHY_DEVICE_ID:
         _probe(f"gate REFUSE {bdf}: poisoned device id {dev:#06x}")
         raise Bar0Unavailable(
-            f"{bdf} reads {ven:04x}:{dev:04x}, not 10de:{HEALTHY_DEVICE_ID:#06x} "
-            f"-- that is the poisoned-controller config fingerprint (安全红线 1: no BAR0 "
-            f"reads after a trip). Clear it with the board's PEX_RST, then re-check.")
+            f"{bdf} reads {ven:04x}:{dev:04x}, not 10de:{HEALTHY_DEVICE_ID:#06x}: the "
+            f"poisoned-controller config fingerprint (rule 1: no BAR0 reads after a trip). "
+            "Clear it with the board's PEX_RST, then re-check.")
     return ids
 
 def require_mapped(bdf: str = DEFAULT_BDF, bridge: str = DEFAULT_BRIDGE) -> None:

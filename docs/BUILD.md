@@ -1,5 +1,7 @@
 # 构建
 
+[**中文**](BUILD.md) | [English](BUILD_en.md)
+
 `main/` 是固件唯一维护源，`arduino/ga100vfi/` 里的 `.c/.h` 是同步副本（git 忽略）。
 `main/webui.h` 是 `main/webui.html` 的生成物。修改源文件后重新生成，不要直接改副本。
 

@@ -73,8 +73,8 @@ class State(unittest.TestCase):
         """历史里有带外坐标（换过带）时别留下空簇。
 
         带外坐标会被夹到带内再记账，簇却按带外的原坐标建，建不出 arm 就留下一个空簇；空簇
-        只有先验、分数偏乐观，被选中之后 `max(arms)` 拿到空列表 —— search 打完一发就崩在
-        开下一发之前。
+        只有先验、分数偏乐观，被选中之后 `max(arms)` 拿到空列表 —— search 打完一次就崩在
+        开下一次之前。
         """
         bounds = dict(ADAPTIVE, cycle_shots=1000)     # 默认带：delay 10..480
         s = search.Search(self.path, bounds, seed=3)
@@ -88,11 +88,11 @@ class State(unittest.TestCase):
         s.pl.clusters.append(dead)
         self.assertIsNotNone(s.next_coord())
 
-    def test_budget_caps_a_power_cycle(self):
+    def test_shot_cap_ends_a_power_cycle(self):
         s = self.search()
         for i in range(BOUNDS["cycle_shots"]):
             c = s.next_coord()
-            self.assertIsNotNone(c, f"第 {i} 发就不该给了")
+            self.assertIsNotNone(c, f"第 {i} 次就不该给了")
             s.record("under", c["vd"], c["delay"], c["pw"], c["pulses"])
         self.assertIsNone(s.next_coord())
 
@@ -131,10 +131,10 @@ class Scatter(unittest.TestCase):
         self.assertGreater(max(c["delay"] for c in got) - min(c["delay"] for c in got), 300)
         seq = [(c["vd"], c["delay"]) for c in got]
         self.assertEqual([p for i, p in enumerate(seq[1:]) if p == seq[i]], [],
-                         "同一格连打两发不增加信息")
+                         "同一格连打两次不增加信息")
 
     def test_fifty_shots_without_a_reaction_do_not_narrow_anything(self):
-        """夹逼把发数花在一条轴上；均匀散布在同样证据下仍覆盖整带，这是要的行为。"""
+        """夹逼把样本落在一条轴上；均匀散布在同样证据下仍覆盖整带，这是要的行为。"""
         got = self.coords(50, min_v=280, max_v=380, min_delay=10, max_delay=480)
         self.assertGreaterEqual(len({c["vd"] for c in got}), 8)
         self.assertGreaterEqual(len({c["delay"] for c in got}), 20)

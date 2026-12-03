@@ -3,16 +3,16 @@
 红线在这里的落点：
   * 判决只由插着卡的主机给出；FUSECTRL 非 IDLE 立即停读，不再读第二次 BAR0。
   * 每次开 BAR0 之前先看配置空间答不答 10de（bar0.py 的闸门）。
-  * 命中（hit/goldilocks）= 当发停止开火，不补发。
-  * 停火先于交判决：判决一交回板子就打下一发，所以要让这一发是最后一发就先 `op=stop`。
+  * 命中（hit/goldilocks）= 那一次立即停止开火，不补打。
+  * 停火先于交判决：判决一交回板子就打下一次，所以要让这一次是最后一次就先 `op=stop`。
 
-自愈（Recoverer）把"卡离链 / 熔丝控制器毒态 / 窗口内宏停摆"都按**这一发没读到**处理，
+自愈（Recoverer）把"卡离链 / 熔丝控制器毒态 / 窗口内宏停摆"都按**这一次没读到**处理，
 不视为"这条命令该结束"：收尾战役 → 按住 PEX_RST 再释放 → 只读配置空间确认它回到 10de:20c2。
 判据是"判决机累计多久读不回设备"（cfg["dead_s"]），与出现几次毒态无关：复位后回得来就
 继续，无法恢复才退出；退出提示只有一条 —— 整机断电 ≥30 s。
 
-同一坐标连打几发时走一次战役（burst）：板子自己走第 2..N 发，判决仍逐发交回，
-所以逐发判据一条不少，节省的只是战役建立与 HTTP 往返。
+同一坐标连打几次时走一次战役（burst）：板子自己走第 2..N 次，判决仍逐次交回，
+所以逐次判据一条不少，节省的只是战役建立与 HTTP 往返。
 """
 from __future__ import annotations
 
@@ -32,15 +32,15 @@ from .classify import (BOARD_WORD, FUSECTRL, UNREADABLE, FuseControllerStop, Ver
 HEALTHY_DEVICE_ID = 0x20C2
 HEALTHY_IDS = (0x10DE, HEALTHY_DEVICE_ID)
 
-# 台账里 t(...) 的分段顺序：等判决窗口 → 等卡回链 → 读判据 → 交回判决 → 这一发总时长
+# 台账里 t(...) 的分段顺序：等判决窗口 → 等卡回链 → 读判据 → 交回判决 → 这一次总时长
 TIMING = ("await", "link", "read", "post", "total")
 
-# 这些判决词意味着"这一发是这一轮的最后一发"：交判决之前先 op=stop，否则板子立刻自己打下一发
+# 这些判决词意味着"这一次是这一轮的最后一次"：交判决之前先 op=stop，否则板子立刻自己打下一次
 TERMINAL = ("void", "lost")
 
 
 def now() -> str:
-    """台账时间戳，毫秒：算逐发间隔要用它减 t(total) 才知道主机自己占了多少。"""
+    """台账时间戳，毫秒：算逐次间隔要用它减 t(total) 才知道主机自己占了多少。"""
     return datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
 
@@ -74,7 +74,7 @@ class Result:
 
 @dataclass
 class Burst:
-    """规划器/命令行给的"这一发"：同一坐标连打 times 发就走一次战役。"""
+    """规划器/命令行给的"这一次"：同一坐标连打 times 次就走一次战役。"""
 
     coord: dict
     times: int = 1
@@ -111,8 +111,8 @@ def _seen(bdf: str) -> str:
 class Recoverer:
     """设备读不回时的一轮一轮救援：按住 PEX_RST 再释放，只读配置空间确认。
 
-    预算是**累计读不回设备的时长**（`dead_s`）：每次恢复成功就清零。所以"出现过一次毒态"
-    不构成退出理由，"打 200 发每次都短暂离链又恢复"也不构成 —— 只有长时间反复读不回
+    判据是**累计读不回设备的时长**（`dead_s`）：每次恢复成功就清零。所以"出现过一次毒态"
+    不构成退出理由，"打 200 次每次都短暂离链又恢复"也不构成 —— 只有长时间反复读不回
     设备才算无法恢复，此时需要的是断电 ≥30 s，不是一条新命令。
     """
 
@@ -126,7 +126,7 @@ class Recoverer:
             return float(self.cfg["dead_s"])
         return self.dead_at + self.cfg["dead_s"] - time.monotonic()
 
-    def spent(self) -> bool:
+    def timed_out(self) -> bool:
         return self.dead_at is not None and self.left_s() <= 0
 
     def _lost(self) -> None:
@@ -136,7 +136,7 @@ class Recoverer:
         self.dead_at, self.rounds = None, 0
 
     def ensure(self, grace_s: float = 0.0) -> None:
-        """要开火了，卡必须先以 10de:20c2 待在总线上；预算花光才 Stop。
+        """要开火了，卡必须先以 10de:20c2 待在总线上；累计超时才 Stop。
 
         `grace_s` 是纯等待的那一段（刚上电时 link 训练与 POST 本来就要时间）；纯等待
         结束才动复位，因为复位会打断一次本来就要成功的训练。
@@ -148,13 +148,13 @@ class Recoverer:
         if grace_s > 0 and self._wait(grace_s):
             return
         if not self.cfg.get("recover", True):
-            raise Stop(self._dead("（--no-recover：这一轮没让它自愈）"))
-        while not self.spent():
+            raise Stop(self._dead("（--no-recover：不自愈）"))
+        while not self.timed_out():
             hold = (self.cfg["recover_hold_s"] if self.rounds < 2
                     else self.cfg["recover_hold_max_s"])
             self.rounds += 1
-            print(f"     {_seen(self.bdf)}：读不回设备 → 按住 PEX_RST {hold:g} s 再释放"
-                  f"（第 {self.rounds} 轮，剩余预算 {max(0.0, self.left_s()):.0f} s）",
+            print(f"     {_seen(self.bdf)}：读不回设备 → 按 PEX_RST {hold:g} s 再释放"
+                  f"（第 {self.rounds} 轮，剩余 {max(0.0, self.left_s()):.0f} s）",
                   flush=True)
             if revive(self.board, self.bdf, dict(self.cfg, recover_hold_s=hold)):
                 self._back()
@@ -172,10 +172,9 @@ class Recoverer:
         return False
 
     def _dead(self, why: str = "") -> str:
-        return (f"{self.bdf} 在 {self.cfg['dead_s']:.0f} s 里反复读不回设备（现在"
-                f"{_seen(self.bdf)}）{why}：这不是坐标问题，别换坐标。整机断电 ≥30 s"
-                " 再上电（重启判决机走 POST，拉的是同一根线），然后重跑同一条命令："
-                "状态在台账里，发数不重付。")
+        return (f"{self.bdf} 在 {self.cfg['dead_s']:.0f} s 内反复读不回设备"
+                f"（现在 {_seen(self.bdf)}）{why}：不是坐标问题，别换坐标。"
+                "整机断电 ≥30 s 再上电，重跑同一条命令（台账还在，打过的不重打）。")
 
 
 def revive(board: Board, bdf: str, cfg: dict) -> bool:
@@ -205,21 +204,21 @@ def wait_card(board: Board, bdf: str, timeout: float, rec: Recoverer | None = No
 
 def preflight(board: Board, bdf: str, fw: str, baud: int, wait_card_s: float,
               cfg: dict | None = None, rec: Recoverer | None = None) -> dict:
-    """发前闸门。配置类的不一致一发都不发就停；设备类的问题转入自愈。"""
+    """开火前闸门。配置类的不一致一次都不打就停；设备类的问题转入自愈。"""
     cfg = cfg or dict(policy.PACING)
     rec = rec or Recoverer(board, bdf, cfg)
     st = board.status()
     build = str((st.get("net") or {}).get("build", ""))
     if fw != "any" and build.split()[0:1] != [fw]:
-        raise Stop(f"板子自报固件 = {build or '<无 build 字段>'}，期望 {fw}。先刷到本次构建再开火"
-                   "（python -m ga100vfi flash --board …）；确认无误可加 --expect-fw any。")
+        raise Stop(f"板子自报固件 {build or '（无 build 字段）'}，期望 {fw}：先刷到本次构建"
+                   "（`ga100vfi flash --img …`）再开火，或加 --expect-fw any 放行。")
     got = int((st.get("board") or {}).get("baud", 0) or 0)
     if baud != 0 and got != baud:
-        raise Stop(f"板子实际 I2C 速率 = {got} Hz，期望 {baud} Hz。配方几何按 1 MHz 标定，"
-                   "降级速率下每一发的沿宽与配方不可比：查上拉/线长/接线（--expect-baud 0 可放行）。")
+        raise Stop(f"板子实际 I2C 速率 {got} Hz，期望 {baud} Hz：配方按 1 MHz 标定，降级速率下"
+                   "每一次的沿宽与配方不可比。查上拉/线长/接线，或 --expect-baud 0 放行。")
     c = st.get("campaign") or {}
     if c.get("running"):
-        # 上一发被打断在判决之前：闸门可以自己收尾，不要求先手动执行 stop
+        # 上一次被打断在判决之前：闸门可以自己收尾，不要求先手动执行 stop
         print(f"     上一轮未收尾（phase={c.get('phase')} awaiting_verdict="
               f"{bool(c.get('awaiting_verdict'))}）→ op=stop 收尾", flush=True)
         board.stop()
@@ -227,13 +226,13 @@ def preflight(board: Board, bdf: str, fw: str, baud: int, wait_card_s: float,
     wait_card(board, bdf, wait_card_s, rec)
     if ensure_memory_enable(bdf) is None:
         raise Stop(f"{bdf} 配置空间不可达（卡不在总线上）：整机断电 ≥30 s 再上电，"
-                   "然后重跑这条命令。")
+                   "重跑这条命令。")
     time.sleep(cfg["card_settle_s"])
     return st
 
 
 def _await(board: Board, bdf: str, nack0: int, cfg: dict):
-    """等这一发进入待判决。返回 token、None（不用判决的发）或 'absent'。"""
+    """等这一次进入待判决。返回 token、None（不用判决的那一次）或 'absent'。"""
     t0 = time.monotonic()
     absent_since = None
     beat = 0.0
@@ -283,11 +282,11 @@ def judge(board: Board, bdf: str, token, cfg: dict, coord: dict,
     """交回判决。台账词 = 判决词；交回板子的词过 BOARD_WORD（warm 对板子就是 under）。
 
     读不到的一切形态（config 不答、BAR0 全 1、FUSECTRL 毒态/停摆）都落成 `lost` + 备注：
-    毒态不再中断这一轮搜索，它只是"这一发没读到"，交给 Recoverer 处理。从此刻起
+    毒态不再中断这一轮搜索，它只是"这一次没读到"，交给 Recoverer 处理。从此刻起
     到下一次开 BAR0 之前，判据只有配置空间。
 
     `ms` 里填三段计时：`link`（等卡回到 PCIe 并补 memory decode）、`read`（开 BAR0 读判据）、
-    `post`（交回判决）。分段记下来才知道每一发的时间到底花在哪一段。
+    `post`（交回判决）。分段记下来才知道每一次的时间到底耗在哪一段。
     """
     ms = ms if ms is not None else {}
     session, attempt = token
@@ -315,15 +314,15 @@ def judge(board: Board, bdf: str, token, cfg: dict, coord: dict,
     ok = board.verdict(session, attempt, BOARD_WORD.get(word, word))
     ms["post"] = _lap(t0)
     if not ok and not note:
-        note = "判决未被接收：板子会按 no-judge 结束这一轮"
+        note = "判决未被接收：板子按 no-judge 收掉了这一轮"
     return Result(coord["vd"], coord["delay"], coord["pw"], coord["pulses"],
                   word, outcome, note, regs, ms)
 
 
 def _arm(board: Board, coord: dict, cfg: dict, times: int) -> int:
-    """武装一轮战役：同一坐标连打 times 发，板载推进关掉（batch=0，坐标由我们定）。
+    """武装一轮战役：同一坐标连打 times 次，板载推进关掉（batch=0，坐标由我们定）。
 
-    返回当时的 nack 计数，`_await` 用它分辨"这一发没打出去"。上一轮的 `op=stop` 是异步的
+    返回当时的 nack 计数，`_await` 用它分辨"这一次没打出去"。上一轮的 `op=stop` 是异步的
     （板子下一拍才真收），所以 409 不算失败：等到它闲下来再开一次。
     """
     nack0 = int((board.campaign_state() or {}).get("nack") or 0)
@@ -340,7 +339,7 @@ def _arm(board: Board, coord: dict, cfg: dict, times: int) -> int:
             reply = board.start(params)
         except BoardError as exc2:
             raise Stop(f"板子还在忙，开不出新一轮：{exc2}\n"
-                       "     先 `python -m ga100vfi stop`，看 status 里 campaign.running=false 再重跑。")
+                       "     先 `ga100vfi stop`，等 status 里 campaign.running=false 再重跑。")
     if "ERR" in reply or "required" in reply:
         raise Stop(f"开火被板子拒绝：{reply.strip()[:120]}")
     return nack0
@@ -358,9 +357,9 @@ def _wait_idle(board: Board, cfg: dict) -> None:
 
 
 def _one(board: Board, bdf: str, coord: dict, cfg: dict, nack0: int) -> Result:
-    """战役里的一发：等判决窗口 → 读寄存器 → 交回判决。start 由调用方负责。
+    """战役里的一次：等判决窗口 → 读寄存器 → 交回判决。start 由调用方负责。
 
-    分段计时进台账：`await` 是等板子把这一发打完并给出判决窗口（含固件那 settle_ms），
+    分段计时进台账：`await` 是等板子把这一次打完并给出判决窗口（含固件那 settle_ms），
     其余三段由 judge 填；`total` 到判决被接收为止。
     """
     ms: dict = {}
@@ -379,7 +378,7 @@ def _one(board: Board, bdf: str, coord: dict, cfg: dict, nack0: int) -> Result:
         ms["total"] = _lap(t_all)
         return Result(coord["vd"], coord["delay"], coord["pw"], coord["pulses"], "void",
                       "void", ms=ms,
-                      note=f"这一发没打出去（phase={c.get('phase')} nack={c.get('nack')}）："
+                      note=f"这一次没打出去（phase={c.get('phase')} nack={c.get('nack')}）："
                            "VRM 锁或无应答；清故障后仍 pwd=0 要断电")
     r = judge(board, bdf, token, cfg, coord, ms)
     ms["total"] = _lap(t_all)
@@ -387,9 +386,9 @@ def _one(board: Board, bdf: str, coord: dict, cfg: dict, nack0: int) -> Result:
 
 
 def burst(board: Board, bdf: str, coord: dict, cfg: dict, times: int = 1):
-    """一次战役连打 times 发同一坐标：一次 start，判决逐发交回，红线逐发仍然算。
+    """一次战役连打 times 次同一坐标：一次 start，判决逐次交回，红线逐次仍然算。
 
-    板子自己走第 2..N 发（省掉每发一次战役建立与两次 HTTP 往返）。"这一发是这一轮的最后一
+    板子自己走第 2..N 次（省掉每次的战役建立与两次 HTTP 往返）。"这一次是这一轮的最后一
     发"的那些情形（命中、没打出去、没读到）在 `_one`/`judge` 里就于交判决之前先 `op=stop`
     了，所以这里交回控制权让 run 重新武装；未收尾时下一轮开不出来（409）。
     """
@@ -404,7 +403,7 @@ def burst(board: Board, bdf: str, coord: dict, cfg: dict, times: int = 1):
 
 
 def fire(board: Board, bdf: str, coord: dict, cfg: dict) -> Result:
-    """一发一战役：只关心这一发的时候用它。"""
+    """一次一战役：只关心这一次的时候用它。"""
     return next(iter(burst(board, bdf, coord, cfg)))
 
 
@@ -413,29 +412,29 @@ def forensics(bdf: str, out_dir: str) -> str:
     d = os.path.join(out_dir, "window")
     rows = os.path.join(d, "rows.txt")
     return "\n".join([
-        "     取证（全只读；全表读一遍，CMD_SENSE 由 capture 自己发，收尾复判窗口）：",
-        f"       python3 -m ga100vfi window       --bdf {bdf} -o {d}",
-        f"       python3 -m ga100vfi fuse capture --bdf {bdf} -o {rows}",
-        "     之后（计划要 ffcalc gen → sim=SIMULATION OK → verify=belongs to card；窗口没有"
-        "时间限制，可在开窗之后完成，期间不要碰 PEX_RST 与驱动）：",
-        f"       python3 -m ga100vfi fuse crosscheck --bdf {bdf} {rows} <plan.json>",
-        f"       python3 -m ga100vfi fuse burn       --bdf {bdf} {rows} <plan.json> "
+        "     取证（全只读；CMD_SENSE 由 capture 自己发，收尾复判窗口）：",
+        f"       ga100vfi window       --bdf {bdf} -o {d}",
+        f"       ga100vfi fuse capture --bdf {bdf} -o {rows}",
+        "     之后（计划：ffcalc gen → sim 须 SIMULATION OK → verify 须 belongs to card；"
+        "窗口不限时，期间别碰 PEX_RST 与驱动）：",
+        f"       ga100vfi fuse crosscheck --bdf {bdf} {rows} <plan.json>",
+        f"       ga100vfi fuse burn       --bdf {bdf} {rows} <plan.json> "
         "--rows <一条>   # 红线 10：先试烧一条并独立重读，再续烧其余",
     ])
 
 
 def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
         preflight_kw: dict | None = None, revert: bool = False, on_result=None) -> list:
-    """主循环。next_coord() 给下一个坐标（dict 或 Burst，None 即结束），on_result(r) 每发一次。
+    """主循环。next_coord() 给下一个坐标（dict 或 Burst，None 即结束），on_result(r) 每次调用一次。
 
-    退出条件只有三种：发数预算用完 / 命中 / 设备无法恢复（自愈预算花光）。其它异常
+    退出条件只有三种：打满次数上限 / 命中 / 设备无法恢复（自愈超时）。其它异常
     形态一律记入台账并继续。
     """
     rec = Recoverer(board, bdf, cfg)
     preflight(board, bdf, cfg=cfg, rec=rec, **(preflight_kw or {}))
     os.makedirs(out_dir, exist_ok=True)
     tsv = os.path.join(out_dir, "shots.tsv")
-    results, lost_streak, void_streak, spent = [], 0, 0, 0
+    results, lost_streak, void_streak, fired = [], 0, 0, 0
     hit = None
 
     def ledger(r: Result) -> None:
@@ -447,14 +446,14 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
             f.write("\t".join(str(x) for x in (r.line(), r.outcome)) + "\n")
 
     try:
-        while spent < limit:
+        while fired < limit:
             plan = next_coord()
             if plan is None:
                 break
             coord, times = (plan.coord, plan.times) if isinstance(plan, Burst) else (plan, 1)
             try:
-                for r in burst(board, bdf, coord, cfg, min(times, limit - spent)):
-                    spent += 1
+                for r in burst(board, bdf, coord, cfg, min(times, limit - fired)):
+                    fired += 1
                     ledger(r)
                     if r.word in policy.HIT:
                         print(f"== 窗口打开（{r.word}）：什么都别再打，先取证 ==")
@@ -463,21 +462,21 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
                     if r.word == "void":
                         void_streak += 1
                         print(f"     {r.note.split('：')[0]}：不计入数据，继续"
-                              f"（连续 {void_streak} 发）")
+                              f"（连续 {void_streak} 次）")
                         if void_streak >= cfg["max_void"]:
-                            raise Stop(f"连续 {void_streak} 发没打出去：{r.note}")
+                            raise Stop(f"连续 {void_streak} 次没打出去：{r.note}")
                         continue
                     void_streak = 0
                     if r.word == "lost":
                         lost_streak += 1
                         rec.ensure()          # 救不回就直接 Stop（消息里只有冷启）
                         if lost_streak >= cfg["max_lost"]:
-                            raise Stop(f"连续 {lost_streak} 发每发都把卡打离链（每次都自愈回来了）："
+                            raise Stop(f"连续 {lost_streak} 次，每一次都把卡打离链（每次都自愈回来了）："
                                        "这也不是坐标问题，先查接线与配方")
                     else:
                         lost_streak = 0
             except FuseControllerStop as exc:
-                # judge 之外（战役建立路上）读到毒态：同样是一发 lost + 一轮自愈
+                # judge 之外（战役建立路上）读到毒态：同样是一次 lost + 一轮自愈
                 ledger(Result(coord["vd"], coord["delay"], coord["pw"], coord["pulses"],
                               "lost", "lost", str(exc)))
                 board.stop()
@@ -487,7 +486,7 @@ def run(board: Board, bdf: str, next_coord, limit: int, cfg: dict, out_dir: str,
         if revert:
             board.cmd("w")
         st = board.campaign_state()
-        print(f"== 结束：{len(results)} 发（板子 tries={st.get('tries')} phase={st.get('phase')}）"
+        print(f"== 结束：{len(results)} 次（板子 tries={st.get('tries')} phase={st.get('phase')}）"
               f" 证据：{out_dir} ==")
         if hit:
             print(forensics(bdf, out_dir))

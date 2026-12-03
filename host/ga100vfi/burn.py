@@ -30,7 +30,7 @@ IDLE_CTRL = 0xE0040000
 FF_ROW_MIN, FF_ROW_MAX = 222, 487
 ROW_COUNT = 512
 # 全表取证只读一遍，复核改成抽样：关掉窗口的是 PEX_RST、加载驱动、热重启这三样，不是读表
-# 本身（实测开窗 40 分钟后照样取证），所以没必要为"少花时间"付两遍全表的代价。
+# 本身（实测开窗 40 分钟后照样取证），所以没必要为"少花时间"读两遍全表。
 # 怀疑 CMD_READ 本身不稳的时候再用 --twice 走第二遍全表。
 REVERIFY_ROWS = 32
 PROGRAM_TIMEOUT_S = 10.0
@@ -359,11 +359,9 @@ class FuseMacro:
             ctrl = self.rd(FUSECTRL)
             detail = ""
             if not self.command_port_ok(timeout=0.5):
-                detail = ("；而且宏的命令口已不应答（FUSEADDR 落不住）。这张卡上 "
-                          "CMD_SENSE 跑不完就是这个样子：EFP 可能已经翻到 1（融合块确实"
-                          "被重新锁上了），但 FSM 不再报 IDLE，之后任何 CMD_PROGRAM 都只是"
-                          "静默不烧。出路只有冷启之后重新开窗，别再在这个窗口里补烧；"
-                          "重新开窗后若 EFP 已是 1，用 --no-sense 直接 arm+PROGRAM")
+                detail = ("；宏的命令口已不应答（FUSEADDR 落不住）：EFP 可能已翻到 1，"
+                          "但之后任何 CMD_PROGRAM 都静默不烧。只能冷启后重新开窗；"
+                          "重开若 EFP 已是 1，用 --no-sense 直接 arm+PROGRAM")
             raise FuseError("SENSE_CTRL did not return to IDLE within %.0f s "
                             "(FUSECTRL=0x%08x)%s" % (SENSE_TIMEOUT_S, ctrl, detail))
         if self.rd(DSOV_STATUS) != 0:
@@ -442,7 +440,7 @@ def capture(macro, first: int = 0, last: int = ROW_COUNT - 1, *, sense: bool = T
             log=print) -> tuple:
     """全表取证：CMD_SENSE → 一遍 CMD_READ → 抽样复核 → 复判窗口。返回 (rows, meta, problems)。
 
-    一遍就够：这份表是烧写的依据，读两遍不提高可信度，只多花一遍时间。可信度由抽样复核
+    一遍就够：这份表是烧写的依据，读两遍不提高可信度，只多耗一遍时间。可信度由抽样复核
     （默认 32 行）与收尾复判窗口担保：窗口没有时间限制（实测开窗 40 分钟后仍可烧写），
     停摆与毒态会在复判里暴露，那才是这一遍要防的情况。
 
@@ -454,17 +452,17 @@ def capture(macro, first: int = 0, last: int = ROW_COUNT - 1, *, sense: bool = T
     """
     st0 = macro.status()
     if (st0["fusectrl"] & 0xFFFF0000) == 0xBADF0000:
-        return {}, {}, ["FUSECTRL=0x%08x：poison，别再读 BAR0（红线 1）" % st0["fusectrl"]]
+        return {}, {}, ["FUSECTRL=0x%08x：毒态，别再读 BAR0（红线 1）" % st0["fusectrl"]]
     if not FuseMacro.is_idle(st0["fusectrl"]):
         if not macro.command_port_ok(timeout=0.5):
-            return {}, {}, ["宏的命令口不应答（FUSECTRL=0x%08x、FUSEADDR 落不住）：这个窗口已经"
-                            "烧不进去东西了，读回来的也只是上一份快照。冷启（下电或拉 PEX_RST）"
-                            "之后重新开窗（红线 2）" % st0["fusectrl"]]
+            return {}, {}, ["宏的命令口不应答（FUSECTRL=0x%08x、FUSEADDR 落不住）：这个窗口烧不进"
+                            "东西，读回来的只是上一份快照。冷启后重新开窗（红线 13）"
+                            % st0["fusectrl"]]
         return {}, {}, ["FUSECTRL=0x%08x 不在 IDLE，一条命令都别发（红线 2）" % st0["fusectrl"]]
     if st0["boot0"] in (0, 0xFFFFFFFF):
-        return {}, {}, ["PMC_BOOT_0=0x%08x：卡没醒/不在总线，读表没有意义" % st0["boot0"]]
+        return {}, {}, ["PMC_BOOT_0=0x%08x：卡没醒 / 不在总线，读表没有意义" % st0["boot0"]]
     if st0["dsov"] != 0:
-        return {}, {}, ["DSOV=%s：窗口没开，全表取证读不到东西（先寻坐标）" % st0["dsov"]]
+        return {}, {}, ["DSOV=%s：窗口没开，读不到东西（先 search 寻坐标）" % st0["dsov"]]
 
     problems = []
     if sense:
@@ -535,7 +533,7 @@ def burn_plan(macro, plan: dict, snapshot_rows: dict, rows=None, log=print,
     if wanted:
         unknown = wanted - set(all_rows)
         if unknown:
-            log("REFUSED: rows %s not in plan" % sorted(unknown))
+            log("REFUSED: rows %s 不在计划里" % sorted(unknown))
             return 1
     records = [r for r in plan["burn"] if wanted is None or int(r["row"]) in wanted]
 
@@ -547,8 +545,8 @@ def burn_plan(macro, plan: dict, snapshot_rows: dict, rows=None, log=print,
         % (len(live), len(resumed), len(live) - len(resumed)))
     if foreign:
         for row, val in foreign:
-            log("REFUSED: row %d 读回 0x%08x，既不是空白也不是本计划记录 —— "
-                "这块 die 的目标行被人动过，先查清再烧" % (row, val))
+            log("REFUSED: row %d 读回 0x%08x —— 既非空白也非本计划记录：目标行被人动过，"
+                "先查清再烧" % (row, val))
         return 1
 
     notes = []
@@ -558,11 +556,11 @@ def burn_plan(macro, plan: dict, snapshot_rows: dict, rows=None, log=print,
     for p in problems:
         log("FAIL: " + p)
     if problems:
-        log("cross-check failed — refusing to burn")
+        log("REFUSED: cross-check 未通过，不烧")
         return 1
 
     if not macro.window_ok():
-        log("no goldilocks window, aborting: %s" % (macro.status(),))
+        log("STOP: 窗口未开（或已关），中止：%s" % (macro.status(),))
         return 2
     if sense:
         macro.sense()
@@ -576,23 +574,22 @@ def burn_plan(macro, plan: dict, snapshot_rows: dict, rows=None, log=print,
             # 几毫秒回 IDLE、但什么也不烧——烧的是没装载数据的 0，空白行原地不动，一格不消耗。
             # 所以「不发 SENSE 也能烧」不成立，别拿 arm 的断言当担保：FUSEWDATA 本来就恒读 0，
             # 写不进去也是 0。--no-sense 对烧写只有一种情形可用：EFP 已经因为别的原因读 1。
-            log("REFUSED: EFP=%s —— 没发 SENSE 就没有 ENABLE_FUSE_PROGRAM，PROGRAM 会被静默忽略"
-                "（受理、回 IDLE、不落任何熔丝）。--no-sense 请只用于纯读取证（fuse capture）"
-                % st["efp"])
+            log("REFUSED: EFP=%s —— 没发 SENSE 就没有 ENABLE_FUSE_PROGRAM：PROGRAM 被受理、"
+                "回 IDLE、什么也不烧。--no-sense 只用于纯读取证（fuse capture）" % st["efp"])
             return 2
     macro.arm(efp_required=sense)
-    log("armed; burning %d record(s)..." % len(records))
+    log("已放行，烧 %d 条…" % len(records))
     for rec in records:
         row = int(rec["row"])
         if row in resumed:
-            log("skip row %3d 已是 0x%08x（续烧）" % (row, live[row]))
+            log("SKIP row %3d 已是 0x%08x（续烧）" % (row, live[row]))
             continue
         got = macro.burn(row, int(rec["record"], 16))
         log("OK row %3d 0x%08x fields=%s" % (row, got, rec.get("fields")))
     st = macro.status()
-    log("post: CRC=0x%x DSOV=%d FUSEDEBUG=0x%x FUSECTRL=0x%08x"
+    log("收尾判据：CRC=0x%x DSOV=%d FUSEDEBUG=0x%x FUSECTRL=0x%08x"
         % (st["crc"], st["dsov"], st["fusedebug"], st["fusectrl"]))
-    log("done — cold-boot required for the new FF chain to take effect")
+    log("完成 —— 新 FF 链要冷启才生效")
     return 0
 
 def _load_json(path: str) -> dict:
@@ -613,19 +610,19 @@ def _load_rows(path: str) -> dict:
     return rows
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="ga100vfi.burn",
-                                 description="GA100 fuse macro burn tool (see README)")
+    ap = argparse.ArgumentParser(prog="ga100vfi fuse",
+                                 description="GA100 熔丝宏（只读取证 / 计划核对 / 烧写，见 README）")
     ap.add_argument("--bdf", default="0000:01:00.0")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="print fuse-controller status (read-only)")
+    sub.add_parser("status", help="打印熔丝控制器判据（只读）")
     p_probe = sub.add_parser(
-        "probe", help="命中窗口【能不能烧】：SENSE_CTRL + 影子放行 + 七项断言；一行都不烧")
+        "probe", help="判「能不能烧」：SENSE_CTRL + 影子放行 + 七项断言，一行都不烧")
     p_probe.add_argument("--no-sense", action="store_true",
                          help="只读断言，不发 SENSE_CTRL（默认发：ENABLE_FUSE_PROGRAM 只有它能唤回）")
     p_cap = sub.add_parser(
         "capture", help="全表取证（读表前 CMD_SENSE + 一遍 CMD_READ + 抽样复核，只读）")
-    p_cap.add_argument("-o", "--out", required=True, help="rows.txt or ffcalc dump json")
+    p_cap.add_argument("-o", "--out", required=True, help="rows.txt 或 ffcalc dump json")
     p_cap.add_argument("--first", type=int, default=0, help="起始行（默认 0：全表）")
     p_cap.add_argument("--last", type=int, default=ROW_COUNT - 1,
                        help="结束行（默认 %d：FF 池 222..487 之外的行也一并留证据）" % (ROW_COUNT - 1))
@@ -637,36 +634,33 @@ def main(argv=None) -> int:
     p_cap.add_argument("--twice", action="store_true",
                        help="复核改成再读一遍全表：窗口多暴露一倍时间，怀疑 CMD_READ 时才用")
 
-    p_cc = sub.add_parser("crosscheck",
-                          help="offline plan cross-check + live blank-row re-read")
-    p_cc.add_argument("snapshot", help="rows.txt or ffcalc dump json")
-    p_cc.add_argument("plan", help="burn plan json")
-    p_cc.add_argument("--no-live", action="store_true",
-                      help="skip re-reading target rows live")
+    p_cc = sub.add_parser("crosscheck", help="离线核对计划 + 在线复核目标行仍空白")
+    p_cc.add_argument("snapshot", help="rows.txt 或 ffcalc dump json")
+    p_cc.add_argument("plan", help="烧写计划 json")
+    p_cc.add_argument("--no-live", action="store_true", help="不在线重读目标行")
     p_cc.add_argument("--allow-set", action="store_true",
                       help="豁免 clear-only（退回/undo 类计划必然是置位记录）；逐条打 NOTE")
 
-    p_burn = sub.add_parser("burn", help="sense, arm, burn plan rows, verify")
-    p_burn.add_argument("snapshot", help="rows.txt or dump json (cross-check source)")
-    p_burn.add_argument("plan", help="burn plan json")
-    p_burn.add_argument("--rows", help="comma-separated row subset (e.g. test row first)")
-    p_burn.add_argument("--yes", action="store_true", help="skip interactive confirm")
+    p_burn = sub.add_parser("burn", help="sense、arm、按计划烧写、回读校验")
+    p_burn.add_argument("snapshot", help="rows.txt 或 dump json（交叉核对的依据）")
+    p_burn.add_argument("plan", help="烧写计划 json")
+    p_burn.add_argument("--rows", help="只烧这些行（逗号分隔；先试烧一条时用）")
+    p_burn.add_argument("--yes", action="store_true", help="跳过交互确认")
     p_burn.add_argument("--allow-set", action="store_true",
-                        help="同 crosscheck：豁免 clear-only，把置位记录逐条记进日志")
+                        help="同 crosscheck：豁免 clear-only，置位记录逐条记进日志")
     p_burn.add_argument("--no-sense", action="store_true",
-                        help="不发 CMD_SENSE：这张卡上 SENSE 会把 FSM 停在非 IDLE（宏停摆，要 PEX_RST "
-                             "才活）。此时改以 EFP==1 + arm 的七项断言为放行判据，EFP 不为 1 直接拒烧")
+                        help="不发 CMD_SENSE：改以 EFP==1 + arm 的七项断言作放行判据，"
+                             "EFP 不为 1 直接拒烧")
 
-    p_diff = sub.add_parser("diffrows",
-                            help="offline: two FF snapshots vs the plan (only planned rows?)")
-    p_diff.add_argument("before", help="snapshot before the burn (rows.txt or dump json)")
-    p_diff.add_argument("after", help="snapshot after the burn / after cold boot")
-    p_diff.add_argument("--plan", help="burn plan json; without it only the delta is shown")
+    p_diff = sub.add_parser("diffrows", help="离线比对两份快照与计划：是否只有计划内的行变了")
+    p_diff.add_argument("before", help="烧写前的快照（rows.txt 或 dump json）")
+    p_diff.add_argument("after", help="烧写后 / 冷启后的快照")
+    p_diff.add_argument("--plan", help="烧写计划 json；不给则只列差异")
 
-    sub.add_parser("wake", help="set Memory Space Enable so BAR0 stops reading all-ones")
+    sub.add_parser("wake", help="补上 Memory Space Enable，结束 BAR0 读回全 1")
 
-    p_rir = sub.add_parser("rir", help="read the 8-row RIR macro (RWL read gate, restored)")
-    p_rir.add_argument("-o", "--out", help="also dump the raw result as json")
+    p_rir = sub.add_parser("rir", help="读 8 行 RIR 宏（开 RWL 读闸，读完复原）")
+    p_rir.add_argument("-o", "--out", help="同时把原始结果落成 json")
     p_rir.add_argument("--defective", help="fbp_defective 影子值（如 0x2d），用来出槽位判据")
     p_rir.add_argument("--no-shadow", action="store_true",
                        help="不读 BAR0 的 fbp_defective 影子（默认读，用来自动出判据）")
@@ -699,12 +693,12 @@ def main(argv=None) -> int:
             print(line)
         print("   收尾 FUSECTRL=%s（%s）" % (
             "?" if ctrl is None else "0x%08x" % ctrl,
-            "IDLE" if ctrl is not None and FuseMacro.is_idle(ctrl) else "非 IDLE：见 §5 红线 1"))
+            "IDLE" if ctrl is not None and FuseMacro.is_idle(ctrl) else "非 IDLE：见红线 1"))
         if args.out:
             dump["fusectrl_end"] = ctrl
             with open(args.out, "w", encoding="utf-8") as f:
                 json.dump(dump, f, indent=1, sort_keys=True)
-            print("raw ->", args.out)
+            print("   原始数据 ->", args.out)
         return 1 if dump.get("error") else 0
 
     if args.cmd == "capture":
@@ -718,7 +712,7 @@ def main(argv=None) -> int:
         for p in problems:
             print("[!!] %s" % p)
         if problems:
-            print("快照没落盘：%d 项不过，这份表不能当烧写依据" % len(problems))
+            print("REFUSED: 快照未落盘（%d 项不过）—— 这份表不能当烧写依据" % len(problems))
             return 1
         meta["bdf"] = args.bdf
         with open(args.out, "w", encoding="utf-8") as f:
@@ -760,9 +754,9 @@ def main(argv=None) -> int:
             print("FAIL:", p)
         for n in notes:
             print("NOTE:", n)
-        print("%s: plan cross-checks (%d records, %d problems%s)"
+        print("%s：%d 条记录，%d 项问题%s"
               % ("OK" if not problems else "REFUSED", len(plan["burn"]), len(problems),
-                 "，%d 条置位豁免" % len(notes) if notes else ""))
+                 "（%d 条置位豁免）" % len(notes) if notes else ""))
         return 1 if problems else 0
 
     if args.cmd == "status":
@@ -771,7 +765,7 @@ def main(argv=None) -> int:
             st = macro.status()
             for k, v in st.items():
                 print(f"{k:18s} 0x{v:08x}")
-            print("goldilocks window:", "OPEN" if macro.window_ok() else "closed")
+            print("窗口（五检）：", "OPEN" if macro.window_ok() else "CLOSED")
         finally:
             bar.close()
         return 0
@@ -799,8 +793,8 @@ def main(argv=None) -> int:
             problems = macro.armed_problems()
             for p in problems:
                 print("FAIL:", p)
-            print("结论：%s（%d 项断言不过；burn 走的是同一套，所以这里过了就是真能烧）"
-                  % ("可烧" if not problems else "不可烧", len(problems)))
+            print("结论：%s" % ("可烧（burn 走同一套断言，这里过了就是真能烧）" if not problems
+                               else "不可烧（%d 项断言不过，见上面 FAIL）" % len(problems)))
             return 1 if problems else 0
         except FuseError as exc:
             print("[!!] %s" % exc)
@@ -812,8 +806,8 @@ def main(argv=None) -> int:
         from .bar0 import ensure_memory_enable
         r = ensure_memory_enable(args.bdf)
         if r is None:
-            print(f"{args.bdf}: 配置空间读不到（全 0xff 或节点不存在）—— 这是掉卡/没电，"
-                  "不是 memory enable 没开；先按 README「卡不见了」那节分形状")
+            print(f"{args.bdf}: 配置空间读不到（全 0xff 或节点不存在）—— 这是掉卡或没电，不是 "
+                  "memory enable 没开；按 README §8 分情况定位")
             return 3
         print(f"{args.bdf}: Command {r['before']:#06x} -> {r['after']:#06x}"
               + ("（原本已开）" if not r["changed"] else "（本次打开 memory decode）")

@@ -52,16 +52,15 @@ def require_usable_ctrl(ctrl: int) -> int:
     state = fusectrl_state(ctrl)
     if state == STATE_POISONED:
         raise Poisoned(
-            f"FUSECTRL={ctrl:#010x}：熔丝控制器毒态。每次再读 BAR0 都可能挂死 PCIe 上游，"
-            "判据链里没有\"再读一次确认\"。判决机自己就按恢复顺序走：停火 → 按住 PEX_RST 2 s"
-            " 再释放 → 只读配置空间确认（device id 回到 10de:20c2 就算清，一次 BAR0 都不开）；"
-            "手动版是 `reset`；仍无法恢复才重启判决机（POST 拉同一根线），最后整机断电 ≥30 s。")
+            f"FUSECTRL={ctrl:#010x}：熔丝控制器毒态，再读 BAR0 就可能挂死 PCIe 上游（红线 1）。"
+            "自愈按停火 → 按 PEX_RST 2 s → 只读配置空间确认 10de:20c2 走（不开 BAR0）；"
+            "手动版是 `reset`，仍不清才重启判决机，最后整机断电 ≥30 s。")
     if state == STATE_UNKNOWN:
         raise ControllerUnknown(
-            f"FUSECTRL={ctrl:#010x}：既不是 IDLE（{FUSE_IDLE:#010x}）也不是 0xBADFxxxx 触发标记。"
-            "不要解释它，也不要再开火：让毛刺板按 PEX_RST 2 s 后释放，重读一次 FUSECTRL，"
-            "回到 IDLE 才继续。窗口内读到这个多半是 CMD_SENSE 停摆（实测见过 0x00000000）："
-            "这一发按 lost 记账，要烧这个窗口的东西得冷启重开。")
+            f"FUSECTRL={ctrl:#010x}：既不是 IDLE（{FUSE_IDLE:#010x}）也不是 0xBADFxxxx。"
+            "不要解释它，也不要再开火：让板子按 PEX_RST 2 s 后重读，回到 IDLE 才继续。"
+            "窗口内读到它多半是 CMD_SENSE 停摆（实测见过 0x00000000）：这一次按 lost 记账，"
+            "要烧这个窗口的东西得冷启重开。")
     return ctrl
 
 def require_usable(bar) -> int:

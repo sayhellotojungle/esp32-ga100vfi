@@ -34,7 +34,7 @@ class Link:
         self.cmd("J")
 
     def heartbeat(self, info: dict) -> bool:
-        """判决方心跳（板子 peer.c 的 @A 帧）：可打印 ASCII、整帧不超预算。
+        """判决方心跳（板子 peer.c 的 @A 帧）：可打印 ASCII、整帧不超长度上限。
 
         可观测性不是闸门：心跳失败绝不影响判决，所以这里只返回成败。
         """

@@ -2,7 +2,7 @@
 
 断电、换进程、Ctrl-C 之后重跑同一条命令即继续搜索：规划器由历史重放，不序列化内部对象。
 默认规划器是整带均匀散布（policy.LIMITS["strategy"]）：判决词写进历史，但不收窄带。
-命中即冻结 —— 窗口是唯一资产，不许"再补一发确认"。
+命中即冻结 —— 窗口是唯一资产，不许"再补一次确认"。
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class Search:
         self.state = state
         self.b = b or policy.bounds()
         self.hist = [h for h in load(state) if h.get("outcome")]
-        self.spent = 0
+        self.fired = 0
         self.pl = make_planner(self.b, random.Random(seed))
         for h in self.hist:
             self.pl.record(Shot(h["vd"], h["delay"], h["pw"]), h["outcome"])
@@ -62,13 +62,13 @@ class Search:
     def next_coord(self) -> dict | None:
         w = self.frozen()
         if w:
-            print(f"search: 历史里有未处理的命中 {w['word']}（vd={w['vd']} delay={w['delay']}）"
-                  f"⇒ 先取证：`python3 -m ga100vfi window -o <目录>` 然后 `fuse capture` 读全表"
-                  f"（计划用 ffcalc 出，再 `fuse crosscheck` / `fuse burn`）；"
-                  f"确认窗口已过去再 `python -m ga100vfi unfreeze \"<为什么>\"`",
-                  file=sys.stderr)
+            print(f"search: 历史里有未处理的命中 {w['word']}"
+                  f"（vd={w['vd']} delay={w['delay']}）⇒ 先取证："
+                  "`ga100vfi window -o <目录>` → `fuse capture` 读全表 → ffcalc 出计划 → "
+                  "`fuse crosscheck` / `fuse burn`；确认窗口已过去再 "
+                  "`ga100vfi unfreeze \"<理由>\"`", file=sys.stderr)
             return None
-        if self.spent >= self.b["cycle_shots"]:
+        if self.fired >= self.b["cycle_shots"]:
             return None
         s = self.pl.next_shot()
         vd = align_mv(s.v_dip_mv)
@@ -82,7 +82,7 @@ class Search:
 
     def append(self, h: dict) -> None:
         """一条历史 = 发出去的坐标 + 读回来的结局，没有别的状态。"""
-        self.spent += 1
+        self.fired += 1
         self.hist.append(h)
         save(self.state, self.hist)
         self.pl.record(Shot(h["vd"], h["delay"], h["pw"]), h["outcome"])
@@ -90,7 +90,7 @@ class Search:
     def record_result(self, r) -> None:
         """flow.run 的 on_result：判决词与规划器结局都由 flow 算好，这里只落账。
 
-        `void` 不进历史：那一发根本没打出去，不是这个坐标的证据（红线 8）。
+        `void` 不进历史：那一次根本没打出去，不是这个坐标的证据（红线 8）。
         """
         if r.word == "void":
             return
@@ -102,17 +102,17 @@ class Search:
         for h in self.hist:
             tally[h["outcome"]] = tally.get(h["outcome"], 0) + 1
         out = [f"搜索状态 {self.state}（策略 {self.b.get('strategy', 'scatter')}）："
-               f"{len(self.hist)} 发有判决 "
+               f"{len(self.hist)} 次有判决 "
                + " ".join(f"{k}={v}" for k, v in sorted(tally.items()))]
         w = self.frozen()
         if w:
             out.append(f"  [窗口] {w['word']} @ vd={w['vd']} delay={w['delay']} ⇒ 取证："
-                       "python3 -m ga100vfi window -o <目录> → fuse capture -o <目录>/rows.txt"
+                       "ga100vfi window -o <目录> → fuse capture -o <目录>/rows.txt"
                        " → ffcalc 出计划 → fuse crosscheck/burn")
         else:
             s = self.pl.next_shot()
-            out.append(f"  下一发：vd={align_mv(s.v_dip_mv)} delay={s.delay_us} pw={s.pw_us}"
-                       f"（本周期已花 {self.spent}/{self.b['cycle_shots']} 发）")
+            out.append(f"  下一次：vd={align_mv(s.v_dip_mv)} delay={s.delay_us} pw={s.pw_us}"
+                       f"（本周期已打 {self.fired}/{self.b['cycle_shots']} 次）")
         return "\n".join(out)
 
     def dry(self, n: int = 20, assume: str = "under") -> str:
@@ -137,7 +137,7 @@ class Search:
 
 
 def import_run(path: str, state: str, b: dict | None = None) -> int:
-    """把旧运行目录的 shots.tsv 导成历史（老发数变成先验，不重付预算）。"""
+    """把旧运行目录的 shots.tsv 导成历史（旧记录作为先验并入，不重打）。"""
     import re
     b = b or policy.bounds()
     pat = re.compile(r"vd=(\d+).*?(?:delay|d)=(-?\d+).*?-> (\w+)")
