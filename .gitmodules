@@ -1,0 +1,4 @@
+[submodule "third_party/ffcalc"]
+	path = third_party/ffcalc
+	url = https://github.com/sayhellotojungle/cmp170hx-ffcalc
+	branch = master

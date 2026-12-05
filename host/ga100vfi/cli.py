@@ -1,6 +1,6 @@
 """命令行入口：一条命令完成部署后要做的事。
 
-    ga100vfi scan                                     # 找板子与卡，写 ~/ga100vfi/config.json
+    ga100vfi scan                                     # 找板子与卡，写 config.json 与 env.sh
     ga100vfi search                                   # 整带均匀散布，直到窗口打开
     ga100vfi shot    --board http://<IP> --bdf <BDF> --vd 372 --delay 64
     ga100vfi status                                   # 板子 + 卡 + 窗口判据
@@ -9,7 +9,8 @@
     ga100vfi fuse    burn snap.json plan.json         # 烧写（不可逆）
 
 地址有两个出处，都不必人工记录：`--board`/`--bdf` 显式给出，否则读环境变量 `BOARD`/`BDF`，
-再否则读 `scan` 写在 `~/ga100vfi/config.json` 里的那份。没装包装脚本时用 `python3 -m ga100vfi`。
+再否则读 `scan` 写在 `~/ga100vfi/config.json` 里的那份（两条通道都记着时走 HTTP，`--port`
+才走串口）。没装包装脚本时用 `python3 -m ga100vfi`。
 """
 from __future__ import annotations
 
@@ -35,7 +36,9 @@ def _board(a):
     url = getattr(a, "board", "") or os.environ.get("BOARD") or ""
     if not port and not url:
         cfg = discover.load_config()                      # scan 写的那份；没有就算了
-        port, url = cfg.get("port", ""), cfg.get("board", "")
+        # 两条通道都在 config.json 里时走 HTTP：串口是「WiFi 没配好 / 网不通」的备用通道，
+        # 不该成为默认 —— 它一旦成为默认，拔掉 USB 线就表现为「scan 过了却没有一条命令能用」。
+        url, port = cfg.get("board", ""), "" if cfg.get("board") else cfg.get("port", "")
     if port:
         from .uart import UartBoard
         return UartBoard(port, echo=_echo if getattr(a, "echo", False) else None)
@@ -126,6 +129,25 @@ def cmd_status(a) -> int:
     return 0
 
 
+_ENV_KEYS = (("board", "BOARD"), ("bdf", "BDF"), ("port", "GA_PORT"))
+
+
+def _warn_stale_env(found: dict) -> None:
+    """shell 里残留的 `BOARD`/`BDF`/`GA_PORT` 优先于 config.json。
+
+    「scan 明明成功了，后面没有一条命令能用」最常见的就是这个：scan 找到的是新地址，命令用的
+    还是 source 过的那份旧环境变量。scan 每次都重写 env.sh，这里再把冲突当场说出来。
+    """
+    stale = [(name, os.environ[name], found.get(key)) for key, name in _ENV_KEYS
+             if os.environ.get(name) and os.environ.get(name) != found.get(key)]
+    for name, got, want in stale:
+        print(f"[注意] 当前 shell 里 {name}={got}，scan 找到的是 {want or '（这次没找到）'}："
+              f"环境变量盖过 config.json，本次用的就是 shell 里这份", file=sys.stderr)
+    if stale:
+        print("[注意] 重新 source 那份 env.sh（scan 刚重写它），或 unset 掉这几个变量",
+              file=sys.stderr)
+
+
 def cmd_scan(a) -> int:
     """什么都不用知道的第一步：板子在串口上自报 ip，卡在 sysfs 里自报 BDF。"""
     if a.wifi:
@@ -148,15 +170,21 @@ def cmd_scan(a) -> int:
         cfg["card"] = {"device": hex(found["card"]["device"]),
                        "poisoned": found["card"]["poisoned"]}
     if a.no_save:
+        _warn_stale_env(found)
         return 0 if cfg.get("bdf") and (cfg.get("board") or cfg.get("port")) else 2
     path = discover.save_config(cfg)
     print(f"已写 {path}：")
     print(json.dumps(cfg, indent=2, ensure_ascii=False))
-    if a.env:
-        env = os.path.splitext(path)[0] + ".sh"
+    env = os.path.join(os.path.dirname(path) or ".", "env.sh")     # 与 README 里那个名字一致
+    if a.no_env:
+        print(f"（--no-env：没动 {env}）")
+    else:
+        # 每次都重写：env.sh 停在上一轮的地址上，source 过它的 shell 就把 config.json 盖掉了，
+        # 于是「scan 明明成功了，后面没有一条命令能用」。
         with open(env, "w", encoding="utf-8") as f:
             f.write(discover.env_sh(cfg))
-        print(f"可 source 的一份在 {env}（子命令自己会读 config.json，不 source 也行）")
+        print(f"已写 {env}（source 它；不 source 也行，子命令自己会读 config.json）")
+    _warn_stale_env(found)
     print("下一步：ga100vfi status")
     return 0 if cfg.get("bdf") and (cfg.get("board") or cfg.get("port")) else 2
 
@@ -400,14 +428,18 @@ def main(argv=None) -> int:
     d.add_argument("--strategy", default=policy.LIMITS["strategy"])
     d.set_defaults(fn=cmd_dry)
 
-    sc = sub.add_parser("scan", help="找板子与卡：扫串口、认本机那张卡、写 config.json")
+    sc = sub.add_parser("scan", help="找板子与卡：扫串口、认本机那张卡、写 config.json 与 env.sh")
     sc.add_argument("--port", default=os.environ.get("GA_PORT", ""), help="只扫这个串口")
     sc.add_argument("--board", default="", help="额外复核这个地址（上次记录里的会自动试）")
     sc.add_argument("--wifi", default="", help="在串口上把板子接到这个 SSID（不必开配置页面）")
     sc.add_argument("--wifi-pass", default="", help="--wifi 的口令")
     sc.add_argument("--timeout", type=float, default=2.0, help="每个串口/每个地址等多久")
-    sc.add_argument("--no-save", action="store_true", help="只看不写 config.json")
-    sc.add_argument("--env", action="store_true", help="另外写一份可 source 的 env.sh")
+    sc.add_argument("--no-save", action="store_true",
+                    help="只看不写：既不写 config.json 也不写 env.sh")
+    sc.add_argument("--no-env", action="store_true",
+                    help="不写可 source 的 env.sh（默认写，免得 source 到上一轮那份旧的）")
+    sc.add_argument("--env", action="store_true",
+                    help="（已是默认行为，保留兼容旧命令）与不写 --no-env 等价")
     sc.set_defaults(fn=cmd_scan)
 
     sp = sub.add_parser("stop", help="结束板上未收尾的那一轮战役（判决之前被打断时用它）")

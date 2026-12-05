@@ -10,7 +10,10 @@ PLM 全开）。关掉窗口的操作只有三个：`PEX_RST`、加载 `nvidia` 
 
 上游是 [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi)（RP2350）与
 [kate 的毛刺解锁长文](https://blog.kate.land/posts/using-voltage-glitching-to-unlock-the-a100/)。
-FF 链分析与计划交叉验证用同作者的 ffcalc（独立实现，必须与本仓库互相对账）。
+FF 链分析与计划交叉验证用同作者的
+[cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc)（独立实现，必须与本仓库
+互相对账）：它作为 submodule 固定在 `third_party/ffcalc`，clone 之后 `git submodule update --init`
+就现成可用，不必另外找。判决链 `host/ga100vfi/` 不 import 它 —— 对账要的就是两份不同源的实现。
 熔丝之外的几何显现与 Gen4 重训属驱动层（cmpunlocker 一类），不在本仓库范围。
 
 ## 1. 接线
@@ -85,7 +88,11 @@ sudo -E ga100vfi scan                # 扫串口 + 认本机那张卡：板子�
 `install.sh` 不 pip install，而是写一个 `/usr/local/bin/ga100vfi` 包装脚本指向那份
 `host/`：读 BAR0 必须 root，而 `sudo` 看不见 `--user` 装的 site-packages。之后所有子命令
 的地址有两个出处：`--board`/`--bdf`（或环境变量 `BOARD`/`BDF`）优先，都没有就用 `scan`
-写在 `~/ga100vfi/config.json` 里的那份。想 source 一份环境变量也行：`scan --env`。
+写在 `~/ga100vfi/config.json` 里的那份。`scan` 每次还顺手重写 `~/ga100vfi/env.sh`
+（`--no-env` 关掉，`--no-save` 两个都不写）：停在上一轮地址上的 env.sh 比没有更坏 —— source
+过它的 shell 会盖住 config.json，于是「scan 明明成功了，后面没有一条命令能用」；`scan` 检测到
+这种覆盖会当场吐一条 `[注意]` 告诉你是哪个变量、用的哪一份。config.json 里同时记着 HTTP 与
+串口时默认走 HTTP，串口那条要显式 `--port`（它是"WiFi 没配好 / 网不通"时的备用通道，不是默认）。
 
 ## 4. 开跑
 
@@ -123,6 +130,7 @@ ga100vfi search --pulses 3 --pw 198 --min-v 280 --max-v 380 \
 | 脉宽固定（`--pw 198`），不把脉宽放进搜索 | 脉宽是配方参数；多一条轴，所需次数按这一维的格点数成倍增加 |
 | 同坐标连打用 `shot --shots N`（一次 `op=start`，`max=N`） | 板子自己走第 2..N 次，省掉每次的战役建立与两次 HTTP 往返；实测约 **1.1 s 一次**（`shots.tsv` 相邻时间戳相减） |
 | 静默只留板载 `settle_ms`（250 ms，固件下限）那一段，主机不二次盲睡 | 判决前只确认配置空间应答；每次 `t(...)` 分段可核对，哪一段最长就缩短哪一段（`--settle-ms`、`--first-read`） |
+| 有条件就在 BIOS 里把这条槽设成 Gen1（2.5 GT/s） | 每打完一次卡都要重训链路，台账里 `t(link=…)` 就是那一段，而重训时间随代数增加。**这条未在本地实测**：改之前、改之后各跑一批，比 `t(link=…)` 的分布再定；`scan` 会打出当前 `current_link_speed` 与上限 |
 | 判决只读 BAR0 五个寄存器与配置空间，不加载驱动、不 `rescan` | 写 `Retrain`+`rescan` 实测无效，且两次使判决机整机挂死（红线 11） |
 | 判到 `hit`/`goldilocks` 立即停止开火，只读取证 | 补打一次就会把这次开窗的来源换掉（红线 4） |
 | 毒态、停摆、短暂离链不中断，恢复期只读配置空间 | 一次 BAR0 读就可能使上游挂死；整机复位损失的时间远大于一次 `lost`（红线 1、13） |
@@ -183,7 +191,7 @@ OTA 只在 HTTP 上做（`flash` 子命令）。
 剩下的子命令都不开火，只在需要时查询或记入台账：
 
 ```sh
-python3 -m ga100vfi scan                        # 找板子与卡，写 ~/ga100vfi/config.json
+python3 -m ga100vfi scan                        # 找板子与卡，写 ~/ga100vfi/{config.json,env.sh}
 python3 -m ga100vfi scan --wifi <SSID> <口令>    # 在串口上配置网络
 python3 -m ga100vfi dry --shots 10        # 规划器接下来会打哪些坐标（不发）
 python3 -m ga100vfi verify                # 只读一次窗口判据
@@ -221,8 +229,26 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 窗口是不是被这遍取证弄丢的，当场报，不用等 `burn` 才发现。任何一项不过（读数不一致、收尾窗口
 已关、EFP 不为 1）快照都不落盘：这份表是烧写的依据，不可信时不得作为依据。
 
-计划由 ffcalc 生成（`ffcalc gen` → `sim` 必须 `SIMULATION OK` → `verify` 必须
-`belongs to card`），再过本仓库的 `crosscheck`。两套实现互相对账，不许只信一套。
+计划由 ffcalc 生成（`gen` → `sim` 必须打印 `SIMULATION OK` → `verify` 必须打印
+`belongs to card`），再过本仓库的 `fuse crosscheck`。两套实现互相对账，不许只信一套 ——
+所以 ffcalc 只是**引用**：它是本仓库的 submodule
+（[cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc)，固定在
+`third_party/ffcalc`），判决链 `host/ga100vfi/` 不 import 它，参数、快照格式与判定文案以它
+自己的 README 为唯一出处，这里不复制。
+
+```sh
+git submodule update --init                                  # 一次就好：ffcalc 落在 third_party/ffcalc
+cd third_party/ffcalc
+python3 -m ffcalc gen    cards/<uuid>.json -o plan.json      # 目标值用 --set 给，见 ffcalc 的 README
+python3 -m ffcalc sim    cards/<uuid>.json plan.json         # 必须打印 SIMULATION OK
+python3 -m ffcalc verify plan.json --dump cards/<uuid>.json  # 必须打印 belongs to card
+cd ../..
+python3 tools/attach_identity.py third_party/ffcalc/cards/<uuid>.json --bdf 0000:01:00.0
+```
+
+最后那条不需要 `--ffcalc`：它默认就去找 `third_party/ffcalc`（`cards/`、`plans/` 是 ffcalc 按
+cwd 放的运行产物，别提交）。
+
 冷启动之后用 `fuse diffrows` 与 `fuse status` 验收：差异恰好是计划内的行、`CRC=0x55`、
 `DSOV` 回 1、`SBFE` 回 1。
 
@@ -291,6 +317,8 @@ python3 -m ga100vfi fuse diffrows rows-before.txt rows-after.txt --plan plan.jso
 | `scan` 说"没找到板子" | USB 线没插 / 没装 pyserial / 板子不在本机 | 插线再 scan；`install.sh` 装 pyserial；知道地址就 `--board http://<IP>` |
 | `scan` 找到板子但 `sta=false` | 板子还没配网 | `ga100vfi scan --wifi <SSID> <口令>`，或连 SoftAP `GA100VFI`/`ga100glitch` 开页面 |
 | `scan` 在本机看不到卡 | 这台机器不是判决机，或没 root（读不动 sysfs 的 config） | 到插着卡的那台机器上跑；`sudo -E ga100vfi scan` |
+| `scan` 成功了，后面每条命令却都连不上 | shell 里 source 过旧的 env：`BOARD`/`GA_PORT`/`BDF` 优先于 config.json | 重新 source `~/ga100vfi/env.sh`（`scan` 每次重写它，冲突也当场吐 `[注意]`），或 `unset BOARD GA_PORT BDF` 再跑 |
+| 每次判决前都要等卡回链很久 | 链路跑在 Gen3/Gen4：每打完一次都得重训一遍 | 有条件在 BIOS 里把这条槽设成 Gen1（§4 的表）；改前改后各跑一批比 `t(link=…)`。别拿 `setpci` 写上游桥的 `Retrain` 当恢复手段（红线 11） |
 | `void`（板子 nack++，phase=retry） | VRM 锁着或无应答，那一次根本没打出去 | 单次不计入数据，继续；**连续 3 次**（`policy.PACING.max_void`）按硬件问题处理：查接线/上拉/地址，清故障后仍 `pwd=0` 才断电 |
 | `baud` 不是 1000000 | 总线降级，配方几何不再可比 | 查上拉、线长、接触；`--expect-baud 0` 只是放行，不修复问题 |
 | 台账里一片 `lost`，备注是"等不到配置空间应答" | 这一次打完了，但卡回到能答 config 比 `restore_grace_s` 慢 —— 它是截止不是睡眠 | 看台账 `t(link=…)` 的分布再放宽 `policy.PACING.restore_grace_s`；每次 lost 的自愈本来就搭一次复位 |
@@ -324,6 +352,7 @@ host/ga100vfi/   主机端：policy 规程、discover 找设备、board HTTP 与
 host/install.sh  判决机上的安装（Python 版本、pyserial、PATH 上的 ga100vfi）
 docs/images/     接线图
 tools/           deploy.py 部署、gen_webui.py、sync_arduino.py、attach_identity.py
+third_party/     ffcalc（submodule）：出 FF 计划的另一套实现；判决链不 import 它，只与它对账
 ```
 
 ## 10. 已知边界

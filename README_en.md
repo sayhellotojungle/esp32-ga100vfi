@@ -11,8 +11,12 @@ window: `PEX_RST`, loading the `nvidia` driver, a warm reboot. The window does n
 
 Upstream: [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi) (RP2350) and
 [kate's write-up on unlocking the A100 by voltage glitching](https://blog.kate.land/posts/using-voltage-glitching-to-unlock-the-a100/).
-FF-chain analysis and plan cross-checks use the same author's ffcalc (independent implementation —
-the two must be reconciled against each other). Geometry rewriting and Gen4 retraining beyond the
+FF-chain analysis and plan cross-checks use the same author's
+[cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) (independent implementation —
+the two must be reconciled against each other). It is pinned here as a submodule at
+`third_party/ffcalc`: `git submodule update --init` gets it, nobody has to go looking for it, and the
+judging chain in `host/ga100vfi/` never imports it — the reconciliation needs two distinct trees.
+Geometry rewriting and Gen4 retraining beyond the
 fuses belong to the driver layer (cmpunlocker and friends) and are out of scope here.
 
 ## 1. Wiring
@@ -103,7 +107,12 @@ sudo -E ga100vfi scan                # scan serial ports + identify the card in 
 spellings below are the same program: `ga100vfi` is that wrapper, `python3 -m ga100vfi` the module
 form. After that, every subcommand takes its addresses from one of two places: `--board`/`--bdf`
 (or the `BOARD`/`BDF` environment variables) win; otherwise the values `scan` wrote into
-`~/ga100vfi/config.json`. `scan --env` also emits a sourceable environment file.
+`~/ga100vfi/config.json`. `scan` also rewrites `~/ga100vfi/env.sh` every time it runs
+(`--no-env` to skip, `--no-save` to skip both): an env.sh frozen at last round's addresses is
+worse than none — a shell that sourced it hides config.json, which is how "scan succeeded and
+then nothing works" happens; `scan` prints a `[注意]` line naming the overriding variable. When
+config.json holds both HTTP and serial, the default channel is HTTP; the serial one needs an
+explicit `--port` (it is the fallback for "WiFi not provisioned / network down", not the default).
 
 ## 4. Running
 
@@ -145,6 +154,7 @@ per-shot hit probability (expectation 1/p). Every row below is a lever and its j
 | Fix the pulse width (`--pw 198`), keep width out of the search | Width is a recipe parameter; one more axis multiplies the shots required |
 | Repeat one coordinate with `shot --shots N` (one `op=start`, `max=N`) | The board runs shots 2..N itself, saving one campaign setup and two HTTP round trips per shot; measured ≈ **1.1 s/shot** (difference of adjacent `shots.tsv` timestamps) |
 | Keep only the on-board `settle_ms` (250 ms, firmware floor) as quiet time; the host adds no second blind sleep | Only the config-space response is confirmed before judging; every shot's `t(...)` segments are auditable — shorten whichever is longest (`--settle-ms`, `--first-read`) |
+| Where you can, set the slot to Gen1 (2.5 GT/s) in the BIOS | Every shot makes the card retrain its link, which is the `t(link=…)` segment in the ledger, and retrain time grows with the generation. **Not measured in this repo**: run a batch before and after and compare the `t(link=…)` distribution; `scan` prints the current `current_link_speed` and the cap |
 | Judging reads five BAR0 registers plus config space; no driver load, no `rescan` | Writing `Retrain` + `rescan` proved ineffective and hung the whole bench machine twice (rule 11) |
 | Stop firing immediately on `hit`/`goldilocks`, read only | One extra shot replaces the sole origin of this window (rule 4) |
 | Poison, parked macro and brief link loss do not interrupt; recovery reads config space only | A single BAR0 read can hang the upstream port, and a chassis reset loses far more time than one `lost` (rules 1, 13) |
@@ -216,7 +226,7 @@ do not run two judging processes at once. OTA is HTTP-only (the `flash` subcomma
 The remaining subcommands never fire; they only query or record on demand:
 
 ```sh
-python3 -m ga100vfi scan                        # find board and card, write ~/ga100vfi/config.json
+python3 -m ga100vfi scan                        # find board and card, write ~/ga100vfi/{config.json,env.sh}
 python3 -m ga100vfi scan --wifi <SSID> <pass>   # provision the network over serial
 python3 -m ga100vfi dry --shots 10              # which coordinates the planner would fire next (no shots)
 python3 -m ga100vfi verify                      # read the window criteria once
@@ -260,9 +270,25 @@ waiting for `burn` to find out. If any single item fails (readings disagree, win
 end, EFP not 1), the snapshot is not written: an untrustworthy table must not become the basis for
 burning.
 
-The plan comes from ffcalc (`ffcalc gen` → `sim` must report `SIMULATION OK` → `verify` must report
-`belongs to card`), then through this repository's `crosscheck`. Two independent implementations must
-be reconciled; trusting one is not allowed. After a cold boot, accept the result with
+The plan comes from ffcalc (`gen` → `sim` must print `SIMULATION OK` → `verify` must print
+`belongs to card`), then through this repository's `fuse crosscheck`. Two independent implementations
+must be reconciled; trusting one is not allowed — which is why ffcalc is only *referenced*: it is this
+repository's submodule ([cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc), pinned
+at `third_party/ffcalc`), the judging chain never imports it, and its own README stays the single
+source of truth for its flags, snapshot format and verdict wording.
+
+```sh
+git submodule update --init                                  # once; ffcalc lands in third_party/ffcalc
+cd third_party/ffcalc
+python3 -m ffcalc gen    cards/<uuid>.json -o plan.json      # targets via --set, see ffcalc's README
+python3 -m ffcalc sim    cards/<uuid>.json plan.json         # must print SIMULATION OK
+python3 -m ffcalc verify plan.json --dump cards/<uuid>.json  # must print belongs to card
+cd ../..
+python3 tools/attach_identity.py third_party/ffcalc/cards/<uuid>.json --bdf 0000:01:00.0
+```
+
+That last one needs no `--ffcalc`: it defaults to `third_party/ffcalc` (`cards/` and `plans/` are
+ffcalc's own cwd-relative run artifacts — never commit them). After a cold boot, accept the result with
 `fuse diffrows` and `fuse status`: the delta is exactly the planned rows, `CRC=0x55`, `DSOV` back
 to 1, `SBFE` back to 1.
 
@@ -346,6 +372,8 @@ Host output is Chinese; the messages quoted below are translated, code spans are
 | `scan` reports "no board found" | USB cable unplugged / pyserial missing / board on another machine | plug in and scan again; `install.sh` installs pyserial; with a known address use `--board http://<IP>` |
 | `scan` finds the board but `sta=false` | the board is not provisioned | `ga100vfi scan --wifi <SSID> <pass>`, or join SoftAP `GA100VFI`/`ga100glitch` and open the page |
 | `scan` sees no card in this machine | this machine is not the bench machine, or no root (config in sysfs unreadable) | run it on the machine with the card; `sudo -E ga100vfi scan` |
+| `scan` succeeds but every command afterwards fails to connect | the shell still has a sourced env: `BOARD`/`GA_PORT`/`BDF` outrank config.json | source `~/ga100vfi/env.sh` again (`scan` rewrites it every run and prints a `[注意]` on such an override), or `unset BOARD GA_PORT BDF` |
+| Every shot waits a long time for the card to come back | the link runs at Gen3/Gen4: each shot forces a retrain | set the slot to Gen1 in the BIOS where you can (§4 table); compare the `t(link=…)` distribution before and after. Never use a `setpci` write of `Retrain` on the upstream bridge as a recovery step (rule 11) |
 | `void` (board nack++, phase=retry) | the VRM is locked or not answering, the shot never left | not counted as data, continue; **3 in a row** (`policy.PACING.max_void`) is a hardware problem: check wiring/pull-ups/address; only cut power if `pwd=0` persists after clearing the fault |
 | `baud` is not 1000000 | bus downgraded, recipe geometry no longer comparable | check pull-ups, cable length, contacts; `--expect-baud 0` only bypasses, it does not fix anything |
 | A ledger full of `lost` with the note "config space never answered" | the shot completed, but the card came back to answering config slower than `restore_grace_s` — a deadline, not a sleep | look at the `t(link=…)` distribution in the ledger before raising `policy.PACING.restore_grace_s`; every lost already includes one reset as part of self-healing |
@@ -380,6 +408,8 @@ host/ga100vfi/   host side: policy rules, discover finds devices, board HTTP and
 host/install.sh  installation on the bench machine (Python version, pyserial, ga100vfi on PATH)
 docs/images/     wiring diagrams
 tools/           deploy.py, gen_webui.py, sync_arduino.py, attach_identity.py
+third_party/     ffcalc (submodule): the other implementation that emits FF plans; the judging
+                 chain never imports it, it is only reconciled against it
 ```
 
 ## 10. Known limits

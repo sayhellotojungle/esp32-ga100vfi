@@ -4,13 +4,21 @@ import json
 import sys
 from pathlib import Path
 
+def default_ffcalc():
+    """仓库里那份 submodule（third_party/ffcalc）；没 init 就返回 None，让 sys.path 去试。"""
+    root = Path(__file__).resolve().parents[1] / "third_party" / "ffcalc"
+    return str(root) if (root / "ffcalc" / "__init__.py").is_file() else None
+
+
 def load_ffcalc(ffc_calc_dir):
     if ffc_calc_dir:
         sys.path.insert(0, str(Path(ffc_calc_dir).resolve()))
     try:
         from ffcalc import ingest
     except ImportError as exc:
-        raise SystemExit(f"无法 import ffcalc（--ffcalc 给对了吗）：{exc}")
+        raise SystemExit(f"无法 import ffcalc（--ffcalc 给对了吗）：{exc}\n"
+                         "本仓库把它作为 submodule 放在 third_party/ffcalc："
+                         "git submodule update --init third_party/ffcalc")
     try:
         import ffcalc
         if not getattr(ffcalc, "__file__", None):
@@ -44,7 +52,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("dump", help="ffcalc.capture + mergeff 产出的快照 json（就地更新）")
     ap.add_argument("--bdf", default=None, help="同时把 BDF 写进快照，便于事后追溯")
-    ap.add_argument("--ffcalc", default=None, help="ffcalc 仓库根目录（含 ffcalc/ 包）")
+    ap.add_argument("--ffcalc", default=default_ffcalc(),
+                    help="ffcalc 仓库根目录（含 ffcalc/ 包）；默认用本仓库的 submodule "
+                         "third_party/ffcalc（没 init 先 git submodule update --init）")
     ap.add_argument("--source", default="ffcalc.capture(sysfs resource0)",
                     help="采集通道，写进 source 字段")
     ap.add_argument("--check", action="store_true", help="只核对已写入的指纹是否与重算一致")

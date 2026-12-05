@@ -113,4 +113,9 @@ sudo pip install -e ~/ga100vfi/host       # pip works too: without sudo -E you m
 | `host/install.sh` | on the bench machine: Python version gate, pyserial, `ga100vfi` on PATH, self-check |
 | `tools/gen_webui.py` | `main/webui.html` → `main/webui.h` (`WEBUI_HTML[]`) |
 | `tools/sync_arduino.py` | `main/*.c\|h` + `partitions.csv` → the sketch directory |
-| `tools/attach_identity.py` | adds the identity fields (uuid/fingerprint) that a driverless host cannot read to an ffcalc dump |
+| `tools/attach_identity.py` | adds the identity fields (uuid/fingerprint) that a driverless host cannot read to an ffcalc dump; `--ffcalc` defaults to the submodule at `third_party/ffcalc` |
+
+ffcalc is pinned as a submodule at `third_party/ffcalc` (`git submodule update --init`; the pin is a
+commit, visible via `git submodule status`): it is the other implementation that emits FF plans and
+reconciles them. The judging chain in `host/ga100vfi/` never imports it, and `tools/deploy.py` never
+ships it to the bench machine (only `host/` is deployed).

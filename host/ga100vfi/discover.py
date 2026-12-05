@@ -2,8 +2,9 @@
 
 新用户最先卡住的一定是 `BOARD` 与 `BDF` 这两个值，而它们本来就不该由人抄：板子在串口上
 自报自己的 ip（`@S` 与 `/api/status` 是同一份 JSON），卡在 sysfs 里自报 BDF 与 device id。
-这里只做四件事：串口上问一圈、拿到 ip 之后用 HTTP 复核一次、本地 sysfs 认一次卡、把结果
-写进 `~/ga100vfi/config.json`。之后所有子命令不必带 `--board`/`--bdf`，也不必 source 什么。
+这里只做四件事：串口上问一圈、拿到 ip 之后用 HTTP 复核一次、本地 sysfs 认一次卡（顺带读一眼
+链路代数）、把结果写进 `~/ga100vfi/config.json` 并重写那份 `env.sh`。之后所有子命令不必带
+`--board`/`--bdf`；两条通道都记到了的时候默认走 HTTP，串口是 `--port` 那条备用通道。
 """
 from __future__ import annotations
 
@@ -110,6 +111,23 @@ def probe_http(url: str, timeout: float = 1.5) -> dict:
         return {"url": url, "error": str(exc)}
 
 
+def _link(root: str, name: str) -> dict:
+    """链路现状（可选）：内核给得出就报，给不出（假 sysfs、老内核）就空着，report 自己省略。
+
+    放进 scan 是因为它决定一件事：每打完一次卡都要重新回链，台账里 `t(link=…)` 那一段的长短
+    与协商到的代数直接相关 —— 先看数，再决定要不要把这条槽设成 Gen1（README §4）。
+    """
+    out = {}
+    for key in ("current_link_speed", "current_link_width",
+                "max_link_speed", "max_link_width"):
+        try:
+            with open(os.path.join(root, name, key), encoding="utf-8") as f:
+                out[key] = f.read().strip()
+        except OSError:
+            return {}
+    return out
+
+
 def pci_cards(root: str = SYSFS) -> list[dict]:
     """本地 sysfs 认卡：配置空间头 4 字节就是身份，`0x2080` 是毒态指纹。
 
@@ -134,7 +152,8 @@ def pci_cards(root: str = SYSFS) -> list[dict]:
             continue
         out.append({"bdf": name, "device": dev,
                     "healthy": dev == HEALTHY_DEVICE_ID,
-                    "poisoned": dev == POISON_DEVICE_ID})
+                    "poisoned": dev == POISON_DEVICE_ID,
+                    "link": _link(root, name)})
     return out
 
 
@@ -187,6 +206,14 @@ def scan(ports: list[str] | None = None, timeout: float = 2.0,
     return out
 
 
+def _gen(speed: str) -> int:
+    """`"5.0 GT/s PCIe"` → 2、`"16.0 GT/s PCIe"` → 4；认不出来返回 0（那就什么都不提示）。"""
+    try:
+        return {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5}[float(str(speed).split()[0])]
+    except (ValueError, IndexError, KeyError):
+        return 0
+
+
 def report(found: dict) -> str:
     """把 scan 的结果打成可读清单：板子在哪、卡在哪、下一步是什么命令。"""
     lines = []
@@ -214,16 +241,35 @@ def report(found: dict) -> str:
             continue
         state = ("10de:20c2，健康" if c["healthy"] else
                  f"10de:{c['device']:#06x}，毒态（板子拉一次 PEX_RST 就能清）")
-        lines.append(f"  卡 {c['bdf']}：{state}")
+        tip = ""
+        if c.get("link"):
+            lk = c["link"]
+            tip = (f"，链路 {lk['current_link_speed']} ×{lk['current_link_width']}"
+                   f"（上限 {lk['max_link_speed']} ×{lk['max_link_width']}）")
+            if _gen(lk["current_link_speed"]) > 1:
+                tip += "：每打完一次卡都要重训链路，有条件把这条槽设成 Gen1 能省一段 " \
+                       "t(link=)（BIOS 里设；见 README §4）"
+        lines.append(f"  卡 {c['bdf']}：{state}{tip}")
     return "\n".join(lines)
 
 
 def env_sh(cfg: dict) -> str:
-    """可选的一份环境变量：子命令自己会读 config.json，这份供习惯 source 的场合使用。"""
-    rows = ["# ga100vfi scan 写的；source 它，或者直接跑子命令（它们自己会读 config.json）"]
-    for key, name in (("board", "BOARD"), ("port", "GA_PORT"), ("bdf", "BDF")):
+    """scan 每次重写的那份可 source 的环境变量（不 source 也行：子命令自己会读 config.json）。
+
+    只在「这一次只有串口这一条通道」时才 export `GA_PORT`：`GA_PORT` 一有值就压过 config.json
+    里的 HTTP 地址，把默认通道悄悄换成串口 —— 拔掉 USB 线就变成「scan 明明成功，后面没有一条
+    命令能用」。串口本身随时可用：`--port /dev/ttyACM0`。
+    """
+    rows = ["# 由 ga100vfi scan 每次重写；不 source 也行：子命令自己会读 config.json"]
+    for key, name in (("board", "BOARD"), ("bdf", "BDF")):
         if cfg.get(key):
             rows.append(f"export {name}={cfg[key]}")
+    if cfg.get("port"):
+        if cfg.get("board"):
+            rows.append(f"# 串口那条通道还在（{cfg['port']}）：要用它加 --port {cfg['port']}；"
+                        "这里故意不 export GA_PORT，免得它盖过 HTTP 那条")
+        else:
+            rows.append(f"export GA_PORT={cfg['port']}")
     if not cfg.get("bdf"):
         rows.append("# BDF：本机没看到 10de:20c2；卡在哪台机器上就在哪台机器上 scan")
     return "\n".join(rows) + "\n"

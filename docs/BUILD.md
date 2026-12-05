@@ -106,4 +106,8 @@ sudo pip install -e ~/ga100vfi/host       # 也可以用 pip：不经 sudo -E �
 | `host/install.sh` | 判决机上：Python 版本闸门、pyserial、PATH 上的 `ga100vfi`、自检 |
 | `tools/gen_webui.py` | `main/webui.html` → `main/webui.h`（`WEBUI_HTML[]`） |
 | `tools/sync_arduino.py` | `main/*.c\|h` + `partitions.csv` → sketch 目录 |
-| `tools/attach_identity.py` | 给 ffcalc 的 dump 补上无驱动主机读不到的身份字段（uuid/fingerprint） |
+| `tools/attach_identity.py` | 给 ffcalc 的 dump 补上无驱动主机读不到的身份字段（uuid/fingerprint）；`--ffcalc` 默认就用 submodule 那份 `third_party/ffcalc` |
+
+ffcalc 以 submodule 固定在 `third_party/ffcalc`（`git submodule update --init` 取它，钉住的是
+一个 commit，`git submodule status` 看得见）：它是出 FF 计划与对账的另一套实现，判决链
+`host/ga100vfi/` 不 import 它，`tools/deploy.py` 也不会把它装到判决机上（部署的只有 `host/`）。
